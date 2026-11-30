@@ -1,8 +1,17 @@
 """
-streamlit_app.py — v11.7
+streamlit_app.py — v11.8
 박스권 스캐너 컨트롤룸
 
 변경 이력:
+  v11.8 - 실전 검증 후속 안정화 (점수·돌파신호 계산식, KRX 연결, 실행 토큰, 집계·이어달리기 구조 변경 없음)
+          UI-01 이어달리기 안내·상태 패널·실행 영역·결과 영역을 각각 슬롯 하나로 묶음.
+                스캔 실행 중에는 결과 슬롯을 '현재 스캔 부분 결과' 표 하나로 덮어써 이전 스캔 잔상 제거
+          UX-02 상단 상태 패널(현재 chunk·진행·상태)을 실행 중 실시간 갱신
+          UI-03 데이터 소스 안내에 실제 단계 표시(진행 중/멈춤/중단/완료), 상태 '멈춤' 표기
+          UI-04 마크다운 물결표 이스케이프, 굵게 표시 뒤 한글 붙음 수정, 권고 문구를 화면 범위·비율로 재계산
+          UI-05 지표 값 천 단위 구분, 후보 비율은 보조 줄로 분리
+          UI-06 후보표 컬럼 폭 px 지정(합계 600px), 스캔 중 표와 완료 후 표 서식 통일
+          COMPAT-01 use_container_width → width="stretch" 전환
   v11.7 - 전체 스캔 안정화 (점수 계산식 변경 없음)
           실행 토큰(modules/scan_guard.py): chunk 실행마다 토큰 발급, 무효 토큰 저장 차단,
           토큰 확인과 저장을 같은 잠금 안에서 처리
@@ -453,6 +462,8 @@ def _short_scan_status(status):
         return "완료"
     if "오류" in status or "확인필요" in status:
         return "확인필요"
+    if "멈춤" in status:
+        return "멈춤"
     if "중단" in status:
         return "중단"
     if "가격" in status or "확인" in status:
@@ -478,19 +489,42 @@ def _scan_completed_for_status():
     )
 
 
-def _render_scan_status_panel(is_running):
+_LIVE_PANEL = {}
+
+
+def _render_scan_status_panel(is_running, slot):
+    """상태 패널. 실행 중에는 chunk·진행 칸을 실시간 갱신할 수 있게 자리를 남긴다 (UX-02)."""
+    _LIVE_PANEL.clear()
+    with slot.container():
+        _render_scan_status_panel_body(is_running)
+
+
+def _update_live_panel(chunk_no, chunk_total, progress, total):
+    if not _LIVE_PANEL:
+        return
+    _LIVE_PANEL["chunk"].metric("현재 chunk", f"{chunk_no} / {chunk_total}")
+    _LIVE_PANEL["progress"].metric("현재 진행", f"{progress:,} / {total:,}")
+    _LIVE_PANEL["state"].metric("상태", "스캔중")
+
+
+def _render_scan_status_panel_body(is_running):
     status = st.session_state.get("scan_current_status", "스캔 진행 중" if is_running else "스캔 완료")
     status_cols = st.columns(4)
-    status_cols[0].metric(
+    chunk_ph = status_cols[0].empty()
+    progress_ph = status_cols[1].empty()
+    chunk_ph.metric(
         "현재 chunk",
         f"{st.session_state.get('scan_current_chunk', 0)} / {st.session_state.get('scan_chunk_total', 0)}",
     )
-    status_cols[1].metric(
+    progress_ph.metric(
         "현재 진행",
-        f"{st.session_state.get('scan_progress', 0)} / {st.session_state.get('scan_total', 0)}",
+        f"{int(st.session_state.get('scan_progress', 0) or 0):,} / {int(st.session_state.get('scan_total', 0) or 0):,}",
     )
     status_cols[2].metric("가격 소스", st.session_state.get("scan_price_src", "-"))
-    status_cols[3].metric("상태", _short_scan_status(status))
+    state_ph = status_cols[3].empty()
+    state_ph.metric("상태", _short_scan_status(status))
+    if is_running:
+        _LIVE_PANEL.update({"chunk": chunk_ph, "progress": progress_ph, "state": state_ph})
 
     current_name = st.session_state.get("scan_current_ticker", "-")
     current_code = st.session_state.get("scan_current_ticker_code", "-")
@@ -504,6 +538,28 @@ def _render_scan_status_panel(is_running):
             st.info("스캔 진행 중입니다. 완료될 때까지 기다려주세요.")
     else:
         st.success("스캔 완료 — 결과를 확인하세요.")
+
+
+def _render_scanning_results(slot):
+    """스캔 실행 중 결과 슬롯: 현재 스캔의 부분 결과만, 단일 요소로 표시 (이전 스캔 잔상 제거, UI-01)."""
+    rows = st.session_state.get("partial_results") or []
+    if not rows:
+        slot.info("현재 스캔 결과를 모으는 중입니다. 저장 지점마다 부분 결과가 여기에 표시됩니다.")
+        return
+    df = _apply_ticker_name_map(pd.DataFrame(rows), st.session_state.get("scan_ticker_name_map", {}))
+    if st.session_state.get("scan_mode") == "full" and "점수" in df.columns:
+        lo, hi = _get_display_score_range()
+        df = df[(df["점수"] >= lo) & (df["점수"] <= hi)]
+    if "점수" in df.columns:
+        df = df.sort_values("점수", ascending=False).reset_index(drop=True)
+    df = _format_candidate_table(df)
+    slot.dataframe(
+        df,
+        width="stretch",
+        hide_index=True,
+        height=320,
+        column_config=_candidate_column_config(),
+    )
 
 
 def _score_band_distribution(df, denominator):
@@ -618,6 +674,18 @@ def _source_status(ticker_src, price_src, is_fallback, cache_date):
     return "정상"
 
 
+def _scan_phase_text():
+    """데이터 소스 안내 끝에 붙는 현재 스캔 단계 (UI-03)."""
+    ss = st.session_state
+    if ss.get("chunk_executing") or ss.get("scan_running"):
+        return "스캔 진행 중"
+    if ss.get("scan_stalled"):
+        return "스캔 멈춤 — 이어달리기 대기"
+    if ss.get("scan_interrupted"):
+        return "스캔 중단 — 부분 결과"
+    return "스캔 완료"
+
+
 def _render_badge_row(market, ticker_src, price_src, mode_label, cache_date, status):
     cols = st.columns(5)
     items = [
@@ -630,12 +698,13 @@ def _render_badge_row(market, ticker_src, price_src, mode_label, cache_date, sta
     for col, (label, val) in zip(cols, items):
         col.markdown(f"**{label}**  \n`{val}`")
 
+    phase = _scan_phase_text()
     if status == "정상":
-        st.success("✅ 정상 수집 — KRX/FDR/PYKRX 기반 데이터로 스캔 중")
+        st.success(f"✅ 정상 수집 — KRX/FDR/PYKRX 기반 데이터 · {phase}")
     elif status == "경고":
-        st.warning(f"⚠️ 캐시 모드 — [{cache_date}] 기준 최근 성공 ticker 목록을 사용 중")
+        st.warning(f"⚠️ 캐시 모드 — [{cache_date}] 기준 최근 성공 ticker 목록 사용 · {phase}")
     else:
-        st.error("🚨 제한 모드 — cache까지 실패해 최종 fallback 종목 기준으로 스캔 중")
+        st.error(f"🚨 제한 모드 — cache까지 실패해 최종 fallback 종목 기준 · {phase}")
 
 
 def _render_price_flow_chart(chart_df):
@@ -730,15 +799,29 @@ def _render_price_flow_chart(chart_df):
         zeroline=False,
     )
 
-    st.plotly_chart(fig, use_container_width=True, config={"displayModeBar": False})
+    st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
 
 
 def _render_candidate_table(df):
-    cols = ["종목코드", "종목명", "점수", "거래량", "이유", "돌파신호"]
-    table_df = df[[col for col in cols if col in df.columns]].copy()
+    table_df = _format_candidate_table(df)
     if table_df.empty:
         st.info("표시할 후보가 없습니다.")
         return
+    st.dataframe(
+        table_df,
+        width="stretch",
+        hide_index=True,
+        height=420,
+        column_config=_candidate_column_config(),
+    )
+
+
+def _format_candidate_table(df):
+    """후보표 공통 서식 (완료 후 후보표와 스캔 중 부분 결과 표가 같은 모양)."""
+    cols = ["종목코드", "종목명", "점수", "거래량", "이유", "돌파신호"]
+    table_df = df[[col for col in cols if col in df.columns]].copy()
+    if table_df.empty or len(table_df.columns) < len(cols):
+        return table_df
 
     code_col, name_col, score_col, volume_col, reason_col, signal_col = cols
 
@@ -776,22 +859,20 @@ def _render_candidate_table(df):
     table_df[volume_col] = pd.to_numeric(table_df[volume_col], errors="coerce").fillna(0).astype("int64")
     table_df[reason_col] = table_df[reason_col].apply(_short_reason)
     table_df[signal_col] = table_df[signal_col].apply(_short_signal)
+    return table_df
 
-    st.dataframe(
-        table_df,
-        use_container_width=True,
-        hide_index=True,
-        height=420,
-        column_config={
-            code_col: st.column_config.TextColumn("종목코드", width="small"),
-            name_col: st.column_config.TextColumn("종목명", width="medium"),
-            score_col: st.column_config.NumberColumn("점수", width="small", format="%d"),
-            volume_col: st.column_config.NumberColumn("거래량", width="small", format="%d"),
-            reason_col: st.column_config.TextColumn("이유", width="medium"),
-            signal_col: st.column_config.TextColumn("돌파신호", width="medium"),
-        },
-    )
-    return
+
+def _candidate_column_config():
+    """후보표 컬럼 폭(px). 6개 합계 600px로 기본 본문 폭(약 704px) 안에 들어가게 맞춤 (UI-06).
+    헤더 클릭 정렬은 st.dataframe 기본 기능 그대로."""
+    return {
+        "종목코드": st.column_config.TextColumn("종목코드", width=74),
+        "종목명": st.column_config.TextColumn("종목명", width=124),
+        "점수": st.column_config.NumberColumn("점수", width=52, format="%d"),
+        "거래량": st.column_config.NumberColumn("거래량", width=96, format="localized"),
+        "이유": st.column_config.TextColumn("이유", width=138),
+        "돌파신호": st.column_config.TextColumn("돌파신호", width=116),
+    }
 
 
 
@@ -841,8 +922,19 @@ def _chart_option_label(row):
     return f"{row['종목명']} / {str(row['종목코드']).zfill(6)} / {row['점수']}점"
 
 
+def _md_escape(text):
+    """마크다운으로 그려지는 문구의 물결표(~)를 이스케이프. 두 개 이상이면 취소선으로 바뀌는 문제 방지 (UI-04)."""
+    out = []
+    prev = ""
+    for ch in str(text):
+        out.append("\\~" if ch == "~" and prev != "\\" else ch)
+        prev = ch
+    return "".join(out)
+
+
 def _score_range_label(score_min, score_max):
-    return f"{score_min}~{score_max}점"
+    # 마크다운 문구(st.info/success/warning 등)에만 쓰이므로 물결표를 이스케이프해 둔다
+    return _md_escape(f"{score_min}~{score_max}점")
 
 
 def _current_scan_context():
@@ -1330,6 +1422,7 @@ def _execute_chunk(
         st.session_state["scan_progress"] = min(total, absolute_current)  # 화면 표시용
         progress_bar.progress(absolute_current / total)
         status_text.text(f"({absolute_current} / {total}) {name}")
+        _update_live_panel(current_chunk_index + 1, len(chunks), min(total, absolute_current), total)
 
     def save_partial_state(partial_rows, processed_count, fail_count, current_index, total, processed_tickers):
         # 결과 행·처리 목록·정상/실패 수를 한 번에(같은 시점 값으로) 저장 → 끊겨도 서로 어긋나지 않음
@@ -1480,8 +1573,8 @@ if is_full_scan:
         help="이 범위에 해당하는 박스권 점수 종목만 표시합니다.",
     )
     st.session_state["ui_score_range"] = (score_min, score_max)
-    st.sidebar.caption(f"현재 범위: {score_min} ~ {score_max}점 | 목표 비율: {RATIO_LOW} ~ {RATIO_HIGH}%")
-    st.caption(f"🔍 전체 스캔 모드 ({market_choice}) — 점수 범위: {score_min} ~ {score_max}점")
+    st.sidebar.caption(_md_escape(f"현재 범위: {score_min} ~ {score_max}점 | 목표 비율: {RATIO_LOW} ~ {RATIO_HIGH}%"))
+    st.caption(_md_escape(f"🔍 전체 스캔 모드 ({market_choice}) — 점수 범위: {score_min} ~ {score_max}점"))
 else:
     top_n = st.sidebar.slider("후보군 종목 수", min_value=15, max_value=100, value=50, step=5)
     st.caption(f"⚡ 빠른 스캔 모드 ({market_choice}) — 거래량 상위 후보군 분석")
@@ -1528,177 +1621,181 @@ show_resume_ui = (
     and not _scan_completed_by_attempts
 )
 
-if show_resume_ui:
-    _prog = _resume_progress
-    _total = _resume_total
-    if st.session_state.get("scan_stalled"):
-        st.warning(
-            f"⚠️ 스캔이 멈춘 것으로 보입니다 (화면 재실행 등으로 실행이 끊김). "
-            f"저장된 진행: {_prog} / {_total} 종목. "
-            "이어달리기를 누르면 저장된 지점부터 다시 시작합니다. 이미 처리한 종목은 다시 세지 않습니다."
-        )
-    else:
-        st.warning(
-            f"⚠️ 이전 스캔이 중단되었거나 앱이 재실행되었습니다. "
-            f"현재 진행: {_prog} / {_total} 종목. "
-            "아래는 저장된 중간 결과입니다. 이어서 확인하거나 다시 스캔할 수 있습니다."
-        )
-    st.info(f"부분 결과 {len(st.session_state.get('partial_results', []))}건 복원됨 — 현재까지 {_prog} / {_total} 종목 기준입니다.")
-    col_resume, col_clear = st.columns([1, 1])
-    with col_resume:
-        resume_btn = st.button("▶️ 이어서 스캔 재개", use_container_width=True)
-    with col_clear:
-        clear_partial_btn = st.button(
-            "🧹 중간 결과 비우기",
-            use_container_width=True,
-            disabled=bool(st.session_state.get("scan_running")),
-        )
+_resume_slot = st.empty()
+if not show_resume_ui:
+    _resume_slot.empty()
+    resume_btn = clear_partial_btn = False
+else:
+  with _resume_slot.container():
+      _prog = _resume_progress
+      _total = _resume_total
+      if st.session_state.get("scan_stalled"):
+          st.warning(
+              f"⚠️ 스캔이 멈춘 것으로 보입니다 (화면 재실행 등으로 실행이 끊김). "
+              f"저장된 진행: {_prog} / {_total} 종목. "
+              "이어달리기를 누르면 저장된 지점부터 다시 시작합니다. 이미 처리한 종목은 다시 세지 않습니다."
+          )
+      else:
+          st.warning(
+              f"⚠️ 이전 스캔이 중단되었거나 앱이 재실행되었습니다. "
+              f"현재 진행: {_prog} / {_total} 종목. "
+              "아래는 저장된 중간 결과입니다. 이어서 확인하거나 다시 스캔할 수 있습니다."
+          )
+      st.info(f"부분 결과 {len(st.session_state.get('partial_results', []))}건 복원됨 — 현재까지 {_prog} / {_total} 종목 기준입니다.")
+      col_resume, col_clear = st.columns([1, 1])
+      with col_resume:
+          resume_btn = st.button("▶️ 이어서 스캔 재개", width="stretch")
+      with col_clear:
+          clear_partial_btn = st.button(
+              "🧹 중간 결과 비우기",
+              width="stretch",
+              disabled=bool(st.session_state.get("scan_running")),
+          )
 
-    if clear_partial_btn:
-        st.session_state["trigger_clear"] = True
+      if clear_partial_btn:
+          st.session_state["trigger_clear"] = True
 
-    if resume_btn and not st.session_state.get("chunk_executing"):
-        if _is_scan_complete_by_attempts(_resume_total):
-            st.info("이미 완료된 스캔입니다.")
-            st.session_state["scan_running"] = False
-            st.session_state["scan_interrupted"] = False
-            st.session_state["chunk_executing"] = False
-            st.session_state["scan_progress"] = _resume_total
-            st.session_state["scan_current_status"] = "스캔 완료"
-            st.session_state["scan_current_ticker"] = "-"
-            st.session_state["scan_current_ticker_code"] = "-"
-        else:
-            st.session_state["trigger_resume"] = True
+      if resume_btn and not st.session_state.get("chunk_executing"):
+          if _is_scan_complete_by_attempts(_resume_total):
+              st.info("이미 완료된 스캔입니다.")
+              st.session_state["scan_running"] = False
+              st.session_state["scan_interrupted"] = False
+              st.session_state["chunk_executing"] = False
+              st.session_state["scan_progress"] = _resume_total
+              st.session_state["scan_current_status"] = "스캔 완료"
+              st.session_state["scan_current_ticker"] = "-"
+              st.session_state["scan_current_ticker_code"] = "-"
+          else:
+              st.session_state["trigger_resume"] = True
 
 # ── 스캔 버튼 ──────────────────────────────────────────────────
 btn_label = f"🔍 {market_choice} 전체 스캔 시작" if is_full_scan else f"⚡ {market_choice} 빠른 스캔 시작"
 is_scan_busy = bool(st.session_state.get("scan_running") or st.session_state.get("chunk_executing"))
-if is_scan_busy:
-    _render_scan_status_panel(is_running=True)
-elif _scan_completed_for_status():
-    _render_scan_status_panel(is_running=False)
-
-scan_start_clicked = st.button(btn_label, use_container_width=True, disabled=is_scan_busy)
+# v11.8: 상태 패널·실행 영역·결과 영역은 각각 슬롯 하나. 이번 실행에서 쓰지 않으면 비운다.
+_status_slot = st.empty()
+scan_start_clicked = st.button(btn_label, width="stretch", disabled=is_scan_busy)
+_exec_slot = st.empty()
+_results_slot = st.empty()
+_exec_request = None
+_exec_slot_used = False
 
 if scan_start_clicked:
     if is_full_scan:
         _prepare_new_full_scan_start(analysis_days)
-        _run_full_scan(
-            scan_market=market_choice,
-            score_min=score_min,
-            score_max=score_max,
-            resume=False,
-            days=analysis_days,
-        )
+        _exec_request = "start"
     else:
-        st.session_state["scan_days"] = analysis_days
-        st.session_state["scan_date"] = datetime.now().strftime("%Y-%m-%d")
-        with st.spinner("분석 중..."):
-            try:
-                today_str = _get_date(1)
-                tickers = None
+      _exec_slot_used = True
+      with _exec_slot.container():
+          st.session_state["scan_days"] = analysis_days
+          st.session_state["scan_date"] = datetime.now().strftime("%Y-%m-%d")
+          with st.spinner("분석 중..."):
+              try:
+                  today_str = _get_date(1)
+                  tickers = None
 
-                if _KRX_AVAILABLE:
-                    try:
-                        krx_market = "KOSDAQ" if market_choice == "KOSDAQ" else "KOSPI"
-                        top_df = krx_stock.get_market_trading_volume_by_ticker(today_str, market=krx_market)
-                        if top_df is not None and not top_df.empty:
-                            tickers = [
-                                str(t).zfill(6)
-                                for t in top_df.sort_values("거래량", ascending=False).head(top_n).index.tolist()
-                            ]
-                    except Exception:
-                        pass
+                  if _KRX_AVAILABLE:
+                      try:
+                          krx_market = "KOSDAQ" if market_choice == "KOSDAQ" else "KOSPI"
+                          top_df = krx_stock.get_market_trading_volume_by_ticker(today_str, market=krx_market)
+                          if top_df is not None and not top_df.empty:
+                              tickers = [
+                                  str(t).zfill(6)
+                                  for t in top_df.sort_values("거래량", ascending=False).head(top_n).index.tolist()
+                              ]
+                      except Exception:
+                          pass
 
-                if not tickers:
-                    fb = FALLBACK_KOSDAQ if market_choice == "KOSDAQ" else FALLBACK_KOSPI
-                    tickers = fb
+                  if not tickers:
+                      fb = FALLBACK_KOSDAQ if market_choice == "KOSDAQ" else FALLBACK_KOSPI
+                      tickers = fb
 
-                if market_choice == "ALL" and _KRX_AVAILABLE:
-                    try:
-                        tickers_k = []
-                        tickers_q = []
-                        for mkt, store in [("KOSPI", tickers_k), ("KOSDAQ", tickers_q)]:
-                            td = krx_stock.get_market_trading_volume_by_ticker(today_str, market=mkt)
-                            if td is not None and not td.empty:
-                                store += [
-                                    str(t).zfill(6)
-                                    for t in td.sort_values("거래량", ascending=False).head(top_n // 2).index.tolist()
-                                ]
-                        merged = list(dict.fromkeys(tickers_k + tickers_q))
-                        merged.sort()
-                        tickers = merged if merged else tickers
-                    except Exception:
-                        pass
+                  if market_choice == "ALL" and _KRX_AVAILABLE:
+                      try:
+                          tickers_k = []
+                          tickers_q = []
+                          for mkt, store in [("KOSPI", tickers_k), ("KOSDAQ", tickers_q)]:
+                              td = krx_stock.get_market_trading_volume_by_ticker(today_str, market=mkt)
+                              if td is not None and not td.empty:
+                                  store += [
+                                      str(t).zfill(6)
+                                      for t in td.sort_values("거래량", ascending=False).head(top_n // 2).index.tolist()
+                                  ]
+                          merged = list(dict.fromkeys(tickers_k + tickers_q))
+                          merged.sort()
+                          tickers = merged if merged else tickers
+                      except Exception:
+                          pass
 
-                start = _get_date(analysis_days)
-                end = _get_date(1)
-                ticker_name_map = _build_ticker_name_map(tickers, market_choice)
-                price_info = get_price_source_for_scan(tickers, start, end, market=market_choice)
+                  start = _get_date(analysis_days)
+                  end = _get_date(1)
+                  ticker_name_map = _build_ticker_name_map(tickers, market_choice)
+                  price_info = get_price_source_for_scan(tickers, start, end, market=market_choice)
 
-                df, processed_count, fail_count, _ = run_scan(
-                    tickers=tickers,
-                    score_threshold=FAST_SCORE_THRESHOLD,
-                    price_source_info=price_info,
-                )
-                df = _apply_ticker_name_map(df, ticker_name_map)
-                ratio = round(len(df) / processed_count * 100, 1) if processed_count > 0 else 0
+                  df, processed_count, fail_count, _ = run_scan(
+                      tickers=tickers,
+                      score_threshold=FAST_SCORE_THRESHOLD,
+                      price_source_info=price_info,
+                  )
+                  df = _apply_ticker_name_map(df, ticker_name_map)
+                  ratio = round(len(df) / processed_count * 100, 1) if processed_count > 0 else 0
 
-                st.session_state.update(
-                    {
-                        "result": df,
-                        "scan_total": len(tickers),
-                        "scan_processed": processed_count,
-                        "scan_fail": fail_count,
-                        "scan_mode": "fast",
-                        "scan_fallback": False,
-                        "scan_market": market_choice,
-                        "scan_ticker_src": "PYKRX",
-                        "scan_ticker_name_map": ticker_name_map,
-                        "scan_price_src": price_info["source"],
-                        "scan_current_status": "빠른 스캔 완료",
-                        "scan_cache_date": price_info.get("cache_date"),
-                        "scan_ratio": ratio,
-                        "scan_threshold_used": FAST_SCORE_THRESHOLD,
-                        "tune_msg": None,
-                        "suggested_threshold": DEFAULT_FULL_THRESHOLD,
-                        "scan_score_min": FAST_SCORE_THRESHOLD,
-                        "scan_score_max": 100,
-                        "scan_days": analysis_days,
-                        "scan_date": st.session_state.get("scan_date", datetime.now().strftime("%Y-%m-%d")),
-                        "partial_results": [],
-                        "processed_tickers": [],
-                        "scan_all_tickers": [],
-                        "scan_tickers": [],
-                        "scan_progress": 0,
-                        "scan_running": False,
-                        "scan_interrupted": False,
-                        "current_chunk_index": 0,
-                        "chunk_executing": False,
-                    }
-                )
-            except Exception as e:
-                st.session_state["scan_running"] = False
-                st.session_state["scan_interrupted"] = False
-                st.session_state["partial_results"] = []
-                st.session_state["processed_tickers"] = []
-                st.session_state["scan_all_tickers"] = []
-                st.session_state["scan_tickers"] = []
-                st.session_state["scan_progress"] = 0
-                st.session_state["current_chunk_index"] = 0
-                st.session_state["chunk_executing"] = False
-                st.error(f"오류 발생: {e}")
+                  st.session_state.update(
+                      {
+                          "result": df,
+                          "scan_total": len(tickers),
+                          "scan_processed": processed_count,
+                          "scan_fail": fail_count,
+                          "scan_mode": "fast",
+                          "scan_fallback": False,
+                          "scan_market": market_choice,
+                          "scan_ticker_src": "PYKRX",
+                          "scan_ticker_name_map": ticker_name_map,
+                          "scan_price_src": price_info["source"],
+                          "scan_current_status": "빠른 스캔 완료",
+                          "scan_cache_date": price_info.get("cache_date"),
+                          "scan_ratio": ratio,
+                          "scan_threshold_used": FAST_SCORE_THRESHOLD,
+                          "tune_msg": None,
+                          "suggested_threshold": DEFAULT_FULL_THRESHOLD,
+                          "scan_score_min": FAST_SCORE_THRESHOLD,
+                          "scan_score_max": 100,
+                          "scan_days": analysis_days,
+                          "scan_date": st.session_state.get("scan_date", datetime.now().strftime("%Y-%m-%d")),
+                          "partial_results": [],
+                          "processed_tickers": [],
+                          "scan_all_tickers": [],
+                          "scan_tickers": [],
+                          "scan_progress": 0,
+                          "scan_running": False,
+                          "scan_interrupted": False,
+                          "current_chunk_index": 0,
+                          "chunk_executing": False,
+                      }
+                  )
+              except Exception as e:
+                  st.session_state["scan_running"] = False
+                  st.session_state["scan_interrupted"] = False
+                  st.session_state["partial_results"] = []
+                  st.session_state["processed_tickers"] = []
+                  st.session_state["scan_all_tickers"] = []
+                  st.session_state["scan_tickers"] = []
+                  st.session_state["scan_progress"] = 0
+                  st.session_state["current_chunk_index"] = 0
+                  st.session_state["chunk_executing"] = False
+                  st.error(f"오류 발생: {e}")
 
 if st.session_state.get("trigger_clear"):
     st.session_state["trigger_clear"] = False
     st.session_state["trigger_resume"] = False
     _clear_partial_state()
-    st.info("중간 결과를 비웠습니다. 새 스캔을 시작할 수 있습니다.")
+    _exec_slot.info("중간 결과를 비웠습니다. 새 스캔을 시작할 수 있습니다.")
+    _exec_slot_used = True
 
 if st.session_state.get("trigger_resume"):
     st.session_state["trigger_resume"] = False
     if _is_scan_complete_by_attempts():
-        st.info("이미 완료된 스캔입니다.")
+        _exec_slot.info("이미 완료된 스캔입니다.")
+        _exec_slot_used = True
         st.session_state["scan_running"] = False
         st.session_state["scan_interrupted"] = False
         st.session_state["chunk_executing"] = False
@@ -1707,251 +1804,287 @@ if st.session_state.get("trigger_resume"):
         st.session_state["scan_current_ticker"] = "-"
         st.session_state["scan_current_ticker_code"] = "-"
     else:
-        _run_full_scan(
-            scan_market=st.session_state.get("scan_market", market_choice),
-            score_min=st.session_state.get("scan_score_min", DEFAULT_FULL_THRESHOLD),
-            score_max=st.session_state.get("scan_score_max", DEFAULT_SCORE_MAX),
-            resume=True,
-            days=st.session_state.get("scan_days", 90),
-        )
+        _exec_request = "resume"
 
 if (
-    st.session_state.get("scan_running")
+    _exec_request is None
+    and st.session_state.get("scan_running")
     and (st.session_state.get("scan_all_tickers") or st.session_state.get("scan_tickers"))
     and not st.session_state.get("chunk_executing")
     and not _is_scan_complete_by_attempts()
     and not st.session_state.get("trigger_clear")
     and not st.session_state.get("trigger_resume")
 ):
-    _run_full_scan(
-        scan_market=st.session_state.get("scan_market", market_choice),
-        score_min=st.session_state.get("scan_score_min", DEFAULT_FULL_THRESHOLD),
-        score_max=st.session_state.get("scan_score_max", DEFAULT_SCORE_MAX),
-        resume=True,
-        days=st.session_state.get("scan_days", 90),
-    )
+    _exec_request = "auto"
+
+if _exec_request:
+    # 실행 중: 상태 패널은 실시간 갱신용, 결과 슬롯은 '현재 스캔 부분 결과' 단일 요소로 덮어씀
+    _render_scan_status_panel(is_running=True, slot=_status_slot)
+    _render_scanning_results(_results_slot)
+    _exec_slot_used = True
+    with _exec_slot.container():
+        if _exec_request == "start":
+            _run_full_scan(
+                scan_market=market_choice,
+                score_min=score_min,
+                score_max=score_max,
+                resume=False,
+                days=analysis_days,
+            )
+        else:
+            _run_full_scan(
+                scan_market=st.session_state.get("scan_market", market_choice),
+                score_min=st.session_state.get("scan_score_min", DEFAULT_FULL_THRESHOLD),
+                score_max=st.session_state.get("scan_score_max", DEFAULT_SCORE_MAX),
+                resume=True,
+                days=st.session_state.get("scan_days", 90),
+            )
+    # 여기 도달 = 실행이 rerun 없이 끝남(거절·오류). 아래에서 일반 화면으로 다시 그린다.
+
+if not _exec_slot_used:
+    _exec_slot.empty()
+if st.session_state.get("scan_running") or st.session_state.get("chunk_executing"):
+    _render_scan_status_panel(is_running=True, slot=_status_slot)
+elif _scan_completed_for_status():
+    _render_scan_status_panel(is_running=False, slot=_status_slot)
+else:
+    _status_slot.empty()
 
 # ── 결과 표시 ──────────────────────────────────────────────────
-_is_partial = False
-if (
-    (st.session_state.get("scan_running") or st.session_state.get("scan_interrupted"))
-    and st.session_state.get("partial_results")
-):
-    display_df = pd.DataFrame(st.session_state["partial_results"])
-    _is_partial = True
-elif "result" in st.session_state:
-    display_df = st.session_state["result"]
-elif st.session_state.get("partial_results"):
-    display_df = pd.DataFrame(st.session_state["partial_results"])
-    _is_partial = True
-else:
-    display_df = None
-
-if display_df is not None:
-    mode = st.session_state.get("scan_mode", "fast")
-    df = _apply_ticker_name_map(display_df.copy(), st.session_state.get("scan_ticker_name_map", {}))
-    display_score_min, display_score_max = _get_display_score_range()
-    score_range_label = _score_range_label(display_score_min, display_score_max)
-    if mode == "full" and "점수" in df.columns:
-        df = df[(df["점수"] >= display_score_min) & (df["점수"] <= display_score_max)].copy()
-    scanned = st.session_state.get("scan_total", 0)
-    processed = st.session_state.get("scan_processed", 0)
-    fail = st.session_state.get("scan_fail", 0)
-    is_fb = st.session_state.get("scan_fallback", False)
-    ratio = round(len(df) / processed * 100, 1) if processed > 0 else 0
-    used_score_min = st.session_state.get("scan_score_min", DEFAULT_FULL_THRESHOLD)
-    tune_msg = st.session_state.get("tune_msg", None)
-    found = len(df)
-    market = st.session_state.get("scan_market", "KOSPI")
-    ticker_src = st.session_state.get("scan_ticker_src", "-")
-    price_src = st.session_state.get("scan_price_src", "-")
-    cache_date = st.session_state.get("scan_cache_date")
-    mode_label = "전체 스캔" if mode == "full" else "빠른 스캔"
-    status = _source_status(ticker_src, price_src, is_fb, cache_date)
-
-    st.divider()
-    _render_badge_row(market, ticker_src, price_src, mode_label, cache_date, status)
-    st.divider()
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("총 대상", f"{scanned}개")
-    col2.metric("정상 처리", f"{processed}개")
-    col3.metric("실패/스킵", f"{fail}개")
-    col4.metric("박스권 후보", f"{found}개  ({ratio}%)")
-
-    if tune_msg and not _is_partial:
-        if mode == "full" and ratio > RATIO_HIGH:
-            st.warning(
-                f"현재 후보 비율은 **{ratio}%**입니다. 목표 후보 비율은 **{RATIO_LOW}~{RATIO_HIGH}%** 수준입니다.\n\n"
-                "현재 40~80점 범위는 후보가 많을 수 있습니다. 실전 검토는 **70~80점**, "
-                "넓게 관찰은 **60~80점**부터 추천합니다."
-            )
-            distribution_rows = _score_band_distribution(df, scanned or processed)
-            if distribution_rows:
-                st.dataframe(pd.DataFrame(distribution_rows), use_container_width=True, hide_index=True)
-        else:
-            suggested = st.session_state.get("suggested_threshold", used_score_min)
-            st.info(f"ℹ️ {tune_msg}\n\n하한값(score_min)을 **{suggested}**으로 조정 후 재스캔하세요.")
-
-    if st.session_state.get("scan_interrupted") is True and not st.session_state.get("scan_stalled"):
-        st.error("스캔 중 오류 발생 — 아래는 저장된 부분 결과입니다.")
-    if st.session_state.get("scan_integrity_errors"):
-        st.warning("집계 검사 불일치: " + " / ".join(st.session_state["scan_integrity_errors"][-3:]))
-
-    if _is_partial:
-        if st.session_state.get("scan_running") and not st.session_state.get("scan_interrupted"):
-            st.info("⏳ 전체 스캔 진행 중입니다. 아래는 지금까지의 중간 결과입니다.")
-        elif st.session_state.get("scan_stalled"):
-            st.warning("⚠️ 스캔이 멈춘 상태입니다. 위의 이어달리기로 계속할 수 있습니다. 아래는 저장된 부분 결과입니다.")
-        else:
-            st.warning("⚠️ 전체 스캔이 완료되기 전 중단되었습니다. 아래는 부분 결과입니다.")
-
-    if df.empty:
-        if mode == "full":
-            st.warning(f"조건에 맞는 종목 없음 — {score_range_label} 범위 내 종목이 없습니다.")
-        else:
-            st.warning("조건에 맞는 종목 없음 — 박스권 종목이 없습니다.")
+# v11.8: 결과 영역 전체를 슬롯 하나에 담는다. 스캔 실행 중에는 이 슬롯을 단일 요소(현재 스캔 부분 결과 표)로
+#        덮어써서 이전 스캔의 TOP5·표·차트 잔상이 남지 않게 한다 (UI-01).
+with _results_slot.container():
+    _is_partial = False
+    if (
+        (st.session_state.get("scan_running") or st.session_state.get("scan_interrupted"))
+        and st.session_state.get("partial_results")
+    ):
+        display_df = pd.DataFrame(st.session_state["partial_results"])
+        _is_partial = True
+    elif "result" in st.session_state:
+        display_df = st.session_state["result"]
+    elif st.session_state.get("partial_results"):
+        display_df = pd.DataFrame(st.session_state["partial_results"])
+        _is_partial = True
     else:
-        if not _is_partial:
-            if mode == "full" and not is_fb:
-                st.success(f"{market} {scanned}개 중 **{found}개** 박스권 후보 ({ratio}%) | {score_range_label} 범위")
-            elif mode == "full" and is_fb:
-                st.error(f"🚨 제한 모드 — {scanned}개 중 **{found}개** 후보 ({ratio}%) | {score_range_label} 범위")
-            else:
-                st.success(f"후보군 {scanned}개 분석 완료 — **{found}개** 결과 ({ratio}%)")
+        display_df = None
 
-        df = df.sort_values(by=["점수", "거래량"], ascending=[False, False]).reset_index(drop=True)
-
-        # 종목명 str 보장
-        if "종목명" in df.columns:
-            df["종목명"] = df["종목명"].astype(str)
-
-        # ── 판단 라벨 함수 ──────────────────────────────────────
-        def _box_label(score):
-            if score >= 80:
-                return "🟢 박스권 가능성 높음"
-            elif score >= 70:
-                return "🟡 애매 구간"
-            else:
-                return "🔴 박스권 아님"
-
-        current_context = _current_scan_context()
-        recent_rejected_codes = {
-            str(item.get("종목코드", "")).strip().zfill(6)
-            for item in st.session_state.get("validation_log", [])
-            if _validation_matches_context(item, current_context)
-            and item.get("판단") in {"아님", "박스권 아님", "👎"}
-        }
-        top_candidates = df.copy()
-        top_candidates["_recent_rejected"] = (
-            top_candidates["종목코드"].astype(str).str.strip().str.zfill(6).isin(recent_rejected_codes)
-        )
-        top_candidates = top_candidates.sort_values(
-            by=["_recent_rejected", "점수", "거래량"],
-            ascending=[True, False, False],
-        ).reset_index(drop=True)
-        top_n_cards = min(len(top_candidates), 5)
-        top_df = top_candidates.head(top_n_cards)
-        st.subheader("🏆 지금 봐야 할 종목 TOP 5")
-        if _is_partial:
-            st.caption("⚠️ 부분 결과 기준 TOP 5")
-        st.caption("점수 내림차순, 동점 종목은 거래량 기준으로 정렬됩니다.")
-
-        if top_df.empty:
-            st.info("검증에서 제외한 종목을 빼면 표시할 TOP5 후보가 없습니다.")
-        else:
-            cols_per_row = 2 if top_n_cards >= 4 else top_n_cards
-            rows = [top_df[i : i + cols_per_row] for i in range(0, len(top_df), cols_per_row)]
-
-            for row_df in rows:
-                cols = st.columns(len(row_df))
-                for col, (_, row) in zip(cols, row_df.iterrows()):
-                    with col:
-                        with st.container(border=True):
-                            st.markdown(f"**{row['종목명']}**")
-                            st.caption(f"`{row['종목코드']}`")
-
-                            score = row["점수"]
-                            if score >= 90:
-                                emoji = "🔥"
-                            elif score >= 80:
-                                emoji = "⚡"
-                            else:
-                                emoji = "🟡"
-
-                            st.metric(label="점수", value=f"{score}점 {emoji}")
-                            st.caption(_box_label(score))
-                            if row.get("_recent_rejected", False):
-                                st.caption("최근 검증: 박스권 아님")
-                            st.write(f"{row['돌파신호']}")
-                            st.write(f"🧠 {row['이유']}")
+    if display_df is not None:
+        mode = st.session_state.get("scan_mode", "fast")
+        df = _apply_ticker_name_map(display_df.copy(), st.session_state.get("scan_ticker_name_map", {}))
+        display_score_min, display_score_max = _get_display_score_range()
+        score_range_label = _score_range_label(display_score_min, display_score_max)
+        if mode == "full" and "점수" in df.columns:
+            df = df[(df["점수"] >= display_score_min) & (df["점수"] <= display_score_max)].copy()
+        scanned = st.session_state.get("scan_total", 0)
+        processed = st.session_state.get("scan_processed", 0)
+        fail = st.session_state.get("scan_fail", 0)
+        is_fb = st.session_state.get("scan_fallback", False)
+        ratio = round(len(df) / processed * 100, 1) if processed > 0 else 0
+        used_score_min = st.session_state.get("scan_score_min", DEFAULT_FULL_THRESHOLD)
+        tune_msg = st.session_state.get("tune_msg", None)
+        if mode == "full" and tune_msg is not None:
+            # v11.8(UI-04): 저장된 권고는 스캔 시점의 '하한값 이상 전체' 기준이라 화면 범위·비율과 어긋남.
+            #               화면에 보이는 범위와 비율로 다시 계산한다.
+            _suggested_now, tune_msg = calc_suggested_threshold(display_score_min, ratio)
+            st.session_state["suggested_threshold"] = _suggested_now
+            used_score_min = display_score_min
+        found = len(df)
+        market = st.session_state.get("scan_market", "KOSPI")
+        ticker_src = st.session_state.get("scan_ticker_src", "-")
+        price_src = st.session_state.get("scan_price_src", "-")
+        cache_date = st.session_state.get("scan_cache_date")
+        mode_label = "전체 스캔" if mode == "full" else "빠른 스캔"
+        status = _source_status(ticker_src, price_src, is_fb, cache_date)
 
         st.divider()
-
-        # ── 검증 요약 통계 ──────────────────────────────────────
-        cnt_high = len(df[df["점수"] >= 80])
-        cnt_mid  = len(df[(df["점수"] >= 70) & (df["점수"] < 80)])
-        cnt_low  = len(df[df["점수"] < 70])
-        st.markdown(
-            f"🧪 **검증 요약** &nbsp;|&nbsp; "
-            f"🟢 80점 이상: **{cnt_high}개** &nbsp; "
-            f"🟡 70~79점: **{cnt_mid}개** &nbsp; "
-            f"🔴 70점 미만: **{cnt_low}개**"
-        )
-
-        st.subheader("박스권 후보")
-        if mode == "full":
-            st.caption(f"{score_range_label} 범위 | 높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
-        else:
-            st.caption(f"높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
-        _render_candidate_table(df)
+        _render_badge_row(market, ticker_src, price_src, mode_label, cache_date, status)
         st.divider()
 
-        chart_labels = [_chart_option_label(row) for _, row in df.iterrows()]
-        selected_label = st.selectbox("차트 볼 종목 선택", ["선택하세요"] + chart_labels)
+        # UI-05: 값은 짧게(천 단위 구분), 후보 비율은 보조 줄(delta)로 분리해 잘리지 않게
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("총 대상", f"{int(scanned or 0):,}개")
+        col2.metric("정상 처리", f"{int(processed or 0):,}개")
+        col3.metric("실패/스킵", f"{int(fail or 0):,}개")
+        col4.metric("박스권 후보", f"{found:,}개", delta=f"비율 {ratio}%", delta_color="off", delta_arrow="off")
 
-        if selected_label != "선택하세요":
-            selected_index = chart_labels.index(selected_label)
-            selected_row = df.iloc[selected_index]
-            selected_name = str(selected_row["종목명"])
-            ticker_code = str(selected_row["종목코드"]).strip().zfill(6)
-            score = selected_row["점수"]
-
-            # ── 검증용 태그 ────────────────────────────────────
-            box_label = _box_label(score)
-            st.subheader(f"{selected_name} — 최근 {analysis_days}일 가격 흐름")
-            col_score, col_label = st.columns([1, 3])
-            with col_score:
-                st.metric(label="박스권 점수", value=f"{score}점")
-            with col_label:
-                st.markdown(f"**판단** &nbsp; {box_label}")
-                st.caption("[검증용] — 알고리즘 기준 임시 분류")
-
-            with st.spinner("차트 불러오는 중..."):
-                chart_df = get_price_chart(
-                    ticker_code,
-                    days=analysis_days,
-                    market=market,
-                    ticker_name=selected_name,
+        if tune_msg and not _is_partial:
+            if mode == "full" and ratio > RATIO_HIGH:
+                # UI-04: 굵게(**) 뒤에 바로 한글이 붙으면 별표가 그대로 보이므로 띄어 쓰고,
+                #        '현재 범위'는 실제 설정 범위로 표시
+                st.warning(
+                    _md_escape(
+                        f"현재 후보 비율: **{ratio}%** (목표 {RATIO_LOW}~{RATIO_HIGH}%)\n\n"
+                        f"현재 설정 범위 {display_score_min}~{display_score_max}점은 후보가 많을 수 있습니다. "
+                        "실전 검토는 **70~80점**, 넓게 관찰은 **60~80점** 범위를 추천합니다."
+                    )
                 )
-            chart_meta = st.session_state.get("chart_meta", {})
-            with st.expander("차트 데이터 로그", expanded=False):
-                st.caption(f"chart_source: {chart_meta.get('chart_source', '-')}")
-                st.caption(f"selected_code: {chart_meta.get('selected_code', ticker_code)}")
-                st.caption(f"selected_name: {chart_meta.get('selected_name', selected_name)}")
-                st.caption(f"market: {chart_meta.get('market', market)}")
-                st.caption(f"row_count: {chart_meta.get('row_count', 0)}")
-                if chart_meta.get("error_message"):
-                    st.caption(f"error_message: {chart_meta.get('error_message')}")
-            if chart_df is None or chart_df.empty:
-                st.warning("차트 데이터를 불러올 수 없습니다.")
+                distribution_rows = _score_band_distribution(df, scanned or processed)
+                if distribution_rows:
+                    st.dataframe(pd.DataFrame(distribution_rows), width="stretch", hide_index=True)
             else:
-                st.caption("빨강=상승 / 파랑=하락 | 일봉 기준")
-                _render_price_flow_chart(chart_df)
+                suggested = st.session_state.get("suggested_threshold", used_score_min)
+                st.info(f"ℹ️ {tune_msg}\n\n하한값(score_min)을 **{suggested}**으로 조정 후 재스캔하세요.")
 
-                # ── 사용자 체크 유도 문구 ──────────────────────
-                with st.expander("🔍 이 종목이 실제로 박스권처럼 보이나요? (검증 체크리스트)"):
-                    st.markdown("""
+        if st.session_state.get("scan_interrupted") is True and not st.session_state.get("scan_stalled"):
+            st.error("스캔 중 오류 발생 — 아래는 저장된 부분 결과입니다.")
+        if st.session_state.get("scan_integrity_errors"):
+            st.warning("집계 검사 불일치: " + " / ".join(st.session_state["scan_integrity_errors"][-3:]))
+
+        if _is_partial:
+            if st.session_state.get("scan_running") and not st.session_state.get("scan_interrupted"):
+                st.info("⏳ 전체 스캔 진행 중입니다. 아래는 지금까지의 중간 결과입니다.")
+            elif st.session_state.get("scan_stalled"):
+                st.warning("⚠️ 스캔이 멈춘 상태입니다. 위의 이어달리기로 계속할 수 있습니다. 아래는 저장된 부분 결과입니다.")
+            else:
+                st.warning("⚠️ 전체 스캔이 완료되기 전 중단되었습니다. 아래는 부분 결과입니다.")
+
+        if df.empty:
+            if mode == "full":
+                st.warning(f"조건에 맞는 종목 없음 — {score_range_label} 범위 내 종목이 없습니다.")
+            else:
+                st.warning("조건에 맞는 종목 없음 — 박스권 종목이 없습니다.")
+        else:
+            if not _is_partial:
+                if mode == "full" and not is_fb:
+                    st.success(f"{market} {scanned}개 중 **{found}개** 박스권 후보 ({ratio}%) | {score_range_label} 범위")
+                elif mode == "full" and is_fb:
+                    st.error(f"🚨 제한 모드 — {scanned}개 중 **{found}개** 후보 ({ratio}%) | {score_range_label} 범위")
+                else:
+                    st.success(f"후보군 {scanned}개 분석 완료 — **{found}개** 결과 ({ratio}%)")
+
+            df = df.sort_values(by=["점수", "거래량"], ascending=[False, False]).reset_index(drop=True)
+
+            # 종목명 str 보장
+            if "종목명" in df.columns:
+                df["종목명"] = df["종목명"].astype(str)
+
+            # ── 판단 라벨 함수 ──────────────────────────────────────
+            def _box_label(score):
+                if score >= 80:
+                    return "🟢 박스권 가능성 높음"
+                elif score >= 70:
+                    return "🟡 애매 구간"
+                else:
+                    return "🔴 박스권 아님"
+
+            current_context = _current_scan_context()
+            recent_rejected_codes = {
+                str(item.get("종목코드", "")).strip().zfill(6)
+                for item in st.session_state.get("validation_log", [])
+                if _validation_matches_context(item, current_context)
+                and item.get("판단") in {"아님", "박스권 아님", "👎"}
+            }
+            top_candidates = df.copy()
+            top_candidates["_recent_rejected"] = (
+                top_candidates["종목코드"].astype(str).str.strip().str.zfill(6).isin(recent_rejected_codes)
+            )
+            top_candidates = top_candidates.sort_values(
+                by=["_recent_rejected", "점수", "거래량"],
+                ascending=[True, False, False],
+            ).reset_index(drop=True)
+            top_n_cards = min(len(top_candidates), 5)
+            top_df = top_candidates.head(top_n_cards)
+            st.subheader("🏆 지금 봐야 할 종목 TOP 5")
+            if _is_partial:
+                st.caption("⚠️ 부분 결과 기준 TOP 5")
+            st.caption("점수 내림차순, 동점 종목은 거래량 기준으로 정렬됩니다.")
+
+            if top_df.empty:
+                st.info("검증에서 제외한 종목을 빼면 표시할 TOP5 후보가 없습니다.")
+            else:
+                cols_per_row = 2 if top_n_cards >= 4 else top_n_cards
+                rows = [top_df[i : i + cols_per_row] for i in range(0, len(top_df), cols_per_row)]
+
+                for row_df in rows:
+                    cols = st.columns(len(row_df))
+                    for col, (_, row) in zip(cols, row_df.iterrows()):
+                        with col:
+                            with st.container(border=True):
+                                st.markdown(f"**{row['종목명']}**")
+                                st.caption(f"`{row['종목코드']}`")
+
+                                score = row["점수"]
+                                if score >= 90:
+                                    emoji = "🔥"
+                                elif score >= 80:
+                                    emoji = "⚡"
+                                else:
+                                    emoji = "🟡"
+
+                                st.metric(label="점수", value=f"{score}점 {emoji}")
+                                st.caption(_box_label(score))
+                                if row.get("_recent_rejected", False):
+                                    st.caption("최근 검증: 박스권 아님")
+                                st.write(f"{row['돌파신호']}")
+                                st.write(f"🧠 {row['이유']}")
+
+            st.divider()
+
+            # ── 검증 요약 통계 ──────────────────────────────────────
+            cnt_high = len(df[df["점수"] >= 80])
+            cnt_mid  = len(df[(df["점수"] >= 70) & (df["점수"] < 80)])
+            cnt_low  = len(df[df["점수"] < 70])
+            st.markdown(
+                f"🧪 **검증 요약** &nbsp;|&nbsp; "
+                f"🟢 80점 이상: **{cnt_high}개** &nbsp; "
+                f"🟡 70\\~79점: **{cnt_mid}개** &nbsp; "
+                f"🔴 70점 미만: **{cnt_low}개**"
+            )
+
+            st.subheader("박스권 후보")
+            if mode == "full":
+                st.caption(f"{score_range_label} 범위 | 높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
+            else:
+                st.caption(f"높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
+            _render_candidate_table(df)
+            st.divider()
+
+            chart_labels = [_chart_option_label(row) for _, row in df.iterrows()]
+            selected_label = st.selectbox("차트 볼 종목 선택", ["선택하세요"] + chart_labels)
+
+            if selected_label != "선택하세요":
+                selected_index = chart_labels.index(selected_label)
+                selected_row = df.iloc[selected_index]
+                selected_name = str(selected_row["종목명"])
+                ticker_code = str(selected_row["종목코드"]).strip().zfill(6)
+                score = selected_row["점수"]
+
+                # ── 검증용 태그 ────────────────────────────────────
+                box_label = _box_label(score)
+                st.subheader(f"{selected_name} — 최근 {analysis_days}일 가격 흐름")
+                col_score, col_label = st.columns([1, 3])
+                with col_score:
+                    st.metric(label="박스권 점수", value=f"{score}점")
+                with col_label:
+                    st.markdown(f"**판단** &nbsp; {box_label}")
+                    st.caption("[검증용] — 알고리즘 기준 임시 분류")
+
+                with st.spinner("차트 불러오는 중..."):
+                    chart_df = get_price_chart(
+                        ticker_code,
+                        days=analysis_days,
+                        market=market,
+                        ticker_name=selected_name,
+                    )
+                chart_meta = st.session_state.get("chart_meta", {})
+                with st.expander("차트 데이터 로그", expanded=False):
+                    st.caption(f"chart_source: {chart_meta.get('chart_source', '-')}")
+                    st.caption(f"selected_code: {chart_meta.get('selected_code', ticker_code)}")
+                    st.caption(f"selected_name: {chart_meta.get('selected_name', selected_name)}")
+                    st.caption(f"market: {chart_meta.get('market', market)}")
+                    st.caption(f"row_count: {chart_meta.get('row_count', 0)}")
+                    if chart_meta.get("error_message"):
+                        st.caption(f"error_message: {chart_meta.get('error_message')}")
+                if chart_df is None or chart_df.empty:
+                    st.warning("차트 데이터를 불러올 수 없습니다.")
+                else:
+                    st.caption("빨강=상승 / 파랑=하락 | 일봉 기준")
+                    _render_price_flow_chart(chart_df)
+
+                    # ── 사용자 체크 유도 문구 ──────────────────────
+                    with st.expander("🔍 이 종목이 실제로 박스권처럼 보이나요? (검증 체크리스트)"):
+                        st.markdown("""
 - 📊 **횡보 구간인가?** — 일정 기간 동안 방향 없이 횡보하는가?
 - 📐 **위/아래 변동이 제한되어 있는가?** — 고가/저가가 일정 범위 안에 갇혀있는가?
 - 🔒 **추세 없이 갇혀 있는 느낌인가?** — MA20/MA60이 수평에 가까운가?
@@ -1960,111 +2093,111 @@ if display_df is not None:
 👉 하나라도 **No** → 점수와 불일치 ⚠️ (엔진 재검토 필요)
 """)
 
-                # ── 사용자 판단 버튼 ────────────────────────────
-                st.markdown("**📝 이 종목 판단 기록**")
+                    # ── 사용자 판단 버튼 ────────────────────────────
+                    st.markdown("**📝 이 종목 판단 기록**")
 
-                # 현재 기록 → 버튼 위로 이동
-                current_context = _current_scan_context()
-                existing = next(
-                    (
-                        v for v in st.session_state["validation_log"]
-                        if str(v.get("종목코드", "")).strip().zfill(6) == str(ticker_code).strip().zfill(6)
-                        and _validation_matches_context(v, current_context)
-                    ),
-                    None
-                )
-                if existing:
-                    judge_emoji = {"맞음": "👍", "애매": "🤔", "아님": "👎"}.get(existing["판단"], "")
-                    st.info(f"현재 기록: {judge_emoji} **{existing['판단']}** (점수 {existing['점수']}점) — 아래 버튼으로 수정 가능")
-                else:
-                    st.caption("아직 판단 기록 없음 — 아래에서 선택하세요")
+                    # 현재 기록 → 버튼 위로 이동
+                    current_context = _current_scan_context()
+                    existing = next(
+                        (
+                            v for v in st.session_state["validation_log"]
+                            if str(v.get("종목코드", "")).strip().zfill(6) == str(ticker_code).strip().zfill(6)
+                            and _validation_matches_context(v, current_context)
+                        ),
+                        None
+                    )
+                    if existing:
+                        judge_emoji = {"맞음": "👍", "애매": "🤔", "아님": "👎"}.get(existing["판단"], "")
+                        st.info(f"현재 기록: {judge_emoji} **{existing['판단']}** (점수 {existing['점수']}점) — 아래 버튼으로 수정 가능")
+                    else:
+                        st.caption("아직 판단 기록 없음 — 아래에서 선택하세요")
 
-                btn_col1, btn_col2, btn_col3 = st.columns(3)
-                with btn_col1:
-                    if st.button("👍 박스권 맞음", key=f"val_yes_{ticker_code}", use_container_width=True):
-                        _save_validation(ticker_code, selected_name, score, "맞음")
-                        st.toast("✅ 맞음으로 기록됐어요", icon="👍")
-                with btn_col2:
-                    if st.button("🤔 애매함", key=f"val_mid_{ticker_code}", use_container_width=True):
-                        _save_validation(ticker_code, selected_name, score, "애매")
-                        st.toast("🤔 애매함으로 기록됐어요", icon="🤔")
-                with btn_col3:
-                    if st.button("👎 아님", key=f"val_no_{ticker_code}", use_container_width=True):
-                        _save_validation(ticker_code, selected_name, score, "아님")
-                        st.toast("❌ 아님으로 기록됐어요", icon="👎")
+                    btn_col1, btn_col2, btn_col3 = st.columns(3)
+                    with btn_col1:
+                        if st.button("👍 박스권 맞음", key=f"val_yes_{ticker_code}", width="stretch"):
+                            _save_validation(ticker_code, selected_name, score, "맞음")
+                            st.toast("✅ 맞음으로 기록됐어요", icon="👍")
+                    with btn_col2:
+                        if st.button("🤔 애매함", key=f"val_mid_{ticker_code}", width="stretch"):
+                            _save_validation(ticker_code, selected_name, score, "애매")
+                            st.toast("🤔 애매함으로 기록됐어요", icon="🤔")
+                    with btn_col3:
+                        if st.button("👎 아님", key=f"val_no_{ticker_code}", width="stretch"):
+                            _save_validation(ticker_code, selected_name, score, "아님")
+                            st.toast("❌ 아님으로 기록됐어요", icon="👎")
 
-# ── 검증 통계 & 다운로드 ───────────────────────────────────────
-vlog = st.session_state.get("validation_log", [])
-if vlog:
-    st.divider()
-    st.subheader("📊 검증 결과")
+    # ── 검증 통계 & 다운로드 ───────────────────────────────────────
+    vlog = st.session_state.get("validation_log", [])
+    if vlog:
+        st.divider()
+        st.subheader("📊 검증 결과")
 
-    # 샘플 수 경고 + 로그 개수
-    vlog_count = len(vlog)
-    st.caption(f"총 검증 데이터: {vlog_count}개")
-    if vlog_count < 20:
-        st.warning(f"⚠️ 검증 데이터가 부족합니다 ({vlog_count}개 / 최소 20개 필요) — 더 많은 종목을 판단해주세요")
+        # 샘플 수 경고 + 로그 개수
+        vlog_count = len(vlog)
+        st.caption(f"총 검증 데이터: {vlog_count}개")
+        if vlog_count < 20:
+            st.warning(f"⚠️ 검증 데이터가 부족합니다 ({vlog_count}개 / 최소 20개 필요) — 더 많은 종목을 판단해주세요")
 
-    vdf = pd.DataFrame(vlog)
+        vdf = pd.DataFrame(vlog)
 
-    def _vstat(df, min_s, max_s):
-        sub = df[(df["점수"] >= min_s) & (df["점수"] < max_s)]
-        if sub.empty:
-            return {"맞음": 0, "애매": 0, "아님": 0, "합계": 0}
-        counts = sub["판단"].value_counts().to_dict()
-        return {
-            "맞음": counts.get("맞음", 0),
-            "애매": counts.get("애매", 0),
-            "아님": counts.get("아님", 0),
-            "합계": len(sub),
-        }
+        def _vstat(df, min_s, max_s):
+            sub = df[(df["점수"] >= min_s) & (df["점수"] < max_s)]
+            if sub.empty:
+                return {"맞음": 0, "애매": 0, "아님": 0, "합계": 0}
+            counts = sub["판단"].value_counts().to_dict()
+            return {
+                "맞음": counts.get("맞음", 0),
+                "애매": counts.get("애매", 0),
+                "아님": counts.get("아님", 0),
+                "합계": len(sub),
+            }
 
-    stat_high = _vstat(vdf, 80, 101)
-    stat_mid  = _vstat(vdf, 70, 80)
-    stat_low  = _vstat(vdf, 0,  70)
+        stat_high = _vstat(vdf, 80, 101)
+        stat_mid  = _vstat(vdf, 70, 80)
+        stat_low  = _vstat(vdf, 0,  70)
 
-    col_h, col_m, col_l = st.columns(3)
-    with col_h:
-        st.markdown("**🟢 80점 이상**")
-        st.markdown(f"- 맞음: **{stat_high['맞음']}**")
-        st.markdown(f"- 애매: **{stat_high['애매']}**")
-        st.markdown(f"- 아님: **{stat_high['아님']}**")
-        st.caption(f"합계 {stat_high['합계']}개")
-    with col_m:
-        st.markdown("**🟡 70~79점**")
-        st.markdown(f"- 맞음: **{stat_mid['맞음']}**")
-        st.markdown(f"- 애매: **{stat_mid['애매']}**")
-        st.markdown(f"- 아님: **{stat_mid['아님']}**")
-        st.caption(f"합계 {stat_mid['합계']}개")
-    with col_l:
-        st.markdown("**🔴 70점 미만**")
-        st.markdown(f"- 맞음: **{stat_low['맞음']}**")
-        st.markdown(f"- 애매: **{stat_low['애매']}**")
-        st.markdown(f"- 아님: **{stat_low['아님']}**")
-        st.caption(f"합계 {stat_low['합계']}개")
+        col_h, col_m, col_l = st.columns(3)
+        with col_h:
+            st.markdown("**🟢 80점 이상**")
+            st.markdown(f"- 맞음: **{stat_high['맞음']}**")
+            st.markdown(f"- 애매: **{stat_high['애매']}**")
+            st.markdown(f"- 아님: **{stat_high['아님']}**")
+            st.caption(f"합계 {stat_high['합계']}개")
+        with col_m:
+            st.markdown("**🟡 70\\~79점**")
+            st.markdown(f"- 맞음: **{stat_mid['맞음']}**")
+            st.markdown(f"- 애매: **{stat_mid['애매']}**")
+            st.markdown(f"- 아님: **{stat_mid['아님']}**")
+            st.caption(f"합계 {stat_mid['합계']}개")
+        with col_l:
+            st.markdown("**🔴 70점 미만**")
+            st.markdown(f"- 맞음: **{stat_low['맞음']}**")
+            st.markdown(f"- 애매: **{stat_low['애매']}**")
+            st.markdown(f"- 아님: **{stat_low['아님']}**")
+            st.caption(f"합계 {stat_low['합계']}개")
 
-    # 신뢰도 가이드
-    with st.expander("📌 점수 신뢰도 판단 기준"):
-        st.markdown("""
+        # 신뢰도 가이드
+        with st.expander("📌 점수 신뢰도 판단 기준"):
+            st.markdown("""
 - 🟢 **80점 이상** → 맞음 비율 **70% 이상**이면 엔진 정상
-- 🟡 **70~79점** → 애매 비율이 높아야 정상 (경계 구간)
+- 🟡 **70\\~79점** → 애매 비율이 높아야 정상 (경계 구간)
 - 🔴 **70점 미만** → 아님 비율이 높아야 정상 (걸러지는 구간)
 
 👉 패턴이 위와 다르면 → **v11.6 점수 튜닝 필요**
 """)
 
-    st.divider()
-    dl_col, clear_col = st.columns([3, 1])
-    with dl_col:
-        csv_data = vdf.to_csv(index=False).encode("utf-8-sig")
-        st.download_button(
-            label="📥 검증 데이터 다운로드 (CSV)",
-            data=csv_data,
-            file_name="validation_log.csv",
-            mime="text/csv",
-            use_container_width=True,
-        )
-    with clear_col:
-        if st.button("🧹 검증 초기화", use_container_width=True):
-            st.session_state["validation_log"] = []
-            st.rerun()
+        st.divider()
+        dl_col, clear_col = st.columns([3, 1])
+        with dl_col:
+            csv_data = vdf.to_csv(index=False).encode("utf-8-sig")
+            st.download_button(
+                label="📥 검증 데이터 다운로드 (CSV)",
+                data=csv_data,
+                file_name="validation_log.csv",
+                mime="text/csv",
+                width="stretch",
+            )
+        with clear_col:
+            if st.button("🧹 검증 초기화", width="stretch"):
+                st.session_state["validation_log"] = []
+                st.rerun()
