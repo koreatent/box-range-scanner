@@ -1,8 +1,9 @@
 """
-streamlit_app.py — v11.8
+streamlit_app.py — v11.9
 박스권 스캐너 컨트롤룸
 
 변경 이력:
+  v11.9 - 전체 스캔 점수 저장과 조회 범위 분리
   v11.8 - 실전 검증 후속 안정화 (점수·돌파신호 계산식, KRX 연결, 실행 토큰, 집계·이어달리기 구조 변경 없음)
           UI-01 이어달리기 안내·상태 패널·실행 영역·결과 영역을 각각 슬롯 하나로 묶음.
                 스캔 실행 중에는 결과 슬롯을 '현재 스캔 부분 결과' 표 하나로 덮어써 이전 스캔 잔상 제거
@@ -72,7 +73,7 @@ streamlit_app.py — v11.8
 import os
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import streamlit as st
@@ -83,6 +84,7 @@ from plotly.subplots import make_subplots
 from box_range_scanner import (
     FALLBACK_KOSDAQ,
     FALLBACK_KOSPI,
+    METRIC_ERROR_COLUMN,
     _get_date,
     get_price_source_for_scan,
     run_scan,
@@ -104,6 +106,7 @@ DEFAULT_FULL_THRESHOLD = DEFAULT_SCORE_MIN
 RATIO_HIGH = 20.0
 RATIO_LOW = 10.0
 CHUNK_SIZE = 100
+FULL_RESULT_SCHEMA = "full-scores-v1"
 
 if "trigger_resume" not in st.session_state:
     st.session_state["trigger_resume"] = False
@@ -553,7 +556,7 @@ def _render_scanning_results(slot):
     df = _apply_ticker_name_map(pd.DataFrame(rows), st.session_state.get("scan_ticker_name_map", {}))
     if st.session_state.get("scan_mode") == "full" and "점수" in df.columns:
         lo, hi = _get_display_score_range()
-        df = df[(df["점수"] >= lo) & (df["점수"] <= hi)]
+        df = _filter_score_range(df, lo, hi)
     if "점수" in df.columns:
         df = df.sort_values("점수", ascending=False).reset_index(drop=True)
     df = _format_candidate_table(df)
@@ -860,9 +863,18 @@ def _format_candidate_table(df):
 
     table_df[code_col] = table_df[code_col].astype(str).str.strip().str.zfill(6)
     table_df[score_col] = pd.to_numeric(table_df[score_col], errors="coerce")
-    table_df[volume_col] = pd.to_numeric(table_df[volume_col], errors="coerce").fillna(0).astype("int64")
+    volume = pd.to_numeric(table_df[volume_col], errors="coerce")
+    table_df[volume_col] = (
+        volume.astype("Int64") if METRIC_ERROR_COLUMN in df else volume.fillna(0).astype("int64")
+    )
     table_df[reason_col] = table_df[reason_col].apply(_short_reason)
     table_df[signal_col] = table_df[signal_col].apply(_short_signal)
+    if METRIC_ERROR_COLUMN in df:
+        errors = df[METRIC_ERROR_COLUMN].fillna("")
+        failed = errors.ne("")
+        table_df.loc[failed, signal_col] = (
+            table_df.loc[failed, signal_col] + " · 오류: " + errors[failed]
+        ).str.lstrip(" ·")
     return table_df
 
 
@@ -905,6 +917,8 @@ def _merge_result_rows(existing_rows, new_df):
         if col not in merged.columns:
             merged[col] = "" if col in ["종목코드", "종목명", "이유", "돌파신호"] else 0
 
+    if METRIC_ERROR_COLUMN in merged.columns:
+        cols.append(METRIC_ERROR_COLUMN)
     return merged[cols]
 
 
@@ -996,6 +1010,22 @@ def _get_display_score_range():
     return score_min, score_max
 
 
+def _filter_score_range(df, score_min, score_max):
+    if "점수" not in df.columns:
+        return df
+    return df.loc[df["점수"].between(score_min, score_max)].copy()
+
+
+def _metric_error_count(df):
+    if METRIC_ERROR_COLUMN not in df.columns:
+        return 0
+    return int(df[METRIC_ERROR_COLUMN].fillna("").ne("").sum())
+
+
+def _candidate_ratio(count, scored):
+    return round(count / scored * 100, 1) if scored else 0
+
+
 def _get_saved_processed_tickers():
     # v11.7: 저장(commit)된 처리 목록만 사용. 진행 표시값으로 앞쪽 종목을 채워 넣지 않는다.
     return _merge_processed_tickers([], st.session_state.get("processed_tickers") or [])
@@ -1048,6 +1078,8 @@ def _clear_partial_state():
         "scan_fallback": False,
         "scan_ratio": 0,
         "scan_threshold_used": 0,
+        "scan_result_schema": None,
+        "full_scan_chart": None,
         "tune_msg": None,
         "suggested_threshold": DEFAULT_FULL_THRESHOLD,
         "scan_score_min": DEFAULT_SCORE_MIN,
@@ -1090,6 +1122,8 @@ def _reset_scan_state_for_new_scan():
         "scan_fallback",
         "scan_ratio",
         "scan_threshold_used",
+        "scan_result_schema",
+        "full_scan_chart",
         "result",
         "tune_msg",
         "suggested_threshold",
@@ -1163,7 +1197,7 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
             return
 
         total = len(tickers)
-        st.info(f"{scan_market} {total}개 종목 스캔 시작 (점수 범위: {_score_range_label(score_min, score_max)})")
+        st.info(f"{scan_market} {total}개 종목 스캔 시작 (조회 시작 범위: {_score_range_label(score_min, score_max)})")
 
         st.session_state.update(
             {
@@ -1173,8 +1207,7 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
                 "scan_total": total,
                 "scan_processed": 0,
                 "scan_fail": 0,
-                "scan_ratio": 0,
-                "scan_threshold_used": score_min,
+                "scan_result_schema": FULL_RESULT_SCHEMA,
                 "scan_score_min": score_min,
                 "scan_score_max": score_max,
                 "scan_days": days,
@@ -1200,6 +1233,9 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
             }
         )
         st.session_state.pop("result", None)
+
+    if st.session_state.get("scan_result_schema") != FULL_RESULT_SCHEMA:
+        return
 
     score_min = st.session_state.get("scan_score_min", score_min)
     if score_max is None:
@@ -1243,14 +1279,12 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
         final_df = _apply_ticker_name_map(_merge_result_rows(partial_rows, None), ticker_name_map)
         processed_total = int(st.session_state.get("scan_processed", 0) or 0)
         fail_total = int(st.session_state.get("scan_fail", 0) or 0)
-        ratio = round(len(final_df) / processed_total * 100, 1) if processed_total > 0 else 0
-        suggested, tune_msg = calc_suggested_threshold(score_min, ratio)
         st.session_state.update(
             _completed_state_updates(
                 final_df, total, processed_total, fail_total, processed_tickers_base, chunks,
                 scan_market, ticker_src, ticker_name_map, is_fallback,
                 st.session_state.get("scan_price_src", "-"), st.session_state.get("scan_cache_date"),
-                ratio, score_min, score_max, suggested, tune_msg, tickers,
+                score_min, score_max, tickers,
             )
         )
         st.rerun()
@@ -1276,7 +1310,7 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
 def _completed_state_updates(
     final_df, total, processed_total, fail_total, processed_tickers, chunks,
     scan_market, ticker_src, ticker_name_map, is_fallback, price_src, cache_date,
-    ratio, score_min, score_max, suggested, tune_msg, tickers,
+    score_min, score_max, tickers,
 ):
     return {
         "result": final_df,
@@ -1290,12 +1324,8 @@ def _completed_state_updates(
         "scan_ticker_name_map": ticker_name_map,
         "scan_price_src": price_src,
         "scan_cache_date": cache_date,
-        "scan_ratio": ratio,
-        "scan_threshold_used": score_min,
         "scan_score_min": score_min,
         "scan_score_max": score_max,
-        "suggested_threshold": suggested,
-        "tune_msg": tune_msg,
         "scan_running": False,
         "scan_interrupted": False,
         "scan_stalled": False,
@@ -1332,12 +1362,12 @@ def _execute_chunk(
     if resume:
         st.info(
             f"이어달리기 진행 중 — chunk {current_chunk_index + 1} / {len(chunks)} "
-            f"| 현재 진행 {len(processed_tickers_base)} / {total} | 범위 {_score_range_label(score_min, score_max)}"
+            f"| 현재 진행 {len(processed_tickers_base)} / {total} | 조회 시작 범위 {_score_range_label(score_min, score_max)}"
         )
     else:
         st.info(
             f"chunk {current_chunk_index + 1} / {len(chunks)} 실행 중 — "
-            f"{len(current_chunk)}개 종목 | 범위 {_score_range_label(score_min, score_max)}"
+            f"{len(current_chunk)}개 종목 | 조회 시작 범위 {_score_range_label(score_min, score_max)}"
         )
 
     if not scan_guard.commit(
@@ -1353,8 +1383,10 @@ def _execute_chunk(
     ):
         return
 
-    start = _get_date(days)
-    end = _get_date(1)
+    scan_date = datetime.fromisoformat(st.session_state.get("scan_date", datetime.now().date().isoformat()))
+    start = (scan_date - timedelta(days=days)).strftime("%Y%m%d")
+    end = (scan_date - timedelta(days=1)).strftime("%Y%m%d")
+    engine_start = (scan_date - timedelta(days=120)).strftime("%Y%m%d")
     try:
         with st.spinner("가격 데이터 소스 확인 중..."):
             price_info = get_price_source_for_scan(current_chunk, start, end, market=scan_market)
@@ -1395,7 +1427,6 @@ def _execute_chunk(
             "scan_cache_date": cache_date,
             "scan_market": scan_market,
             "scan_mode": "full",
-            "scan_threshold_used": score_min,
             "scan_score_min": score_min,
             "scan_score_max": score_max,
             "scan_total": total,
@@ -1455,7 +1486,8 @@ def _execute_chunk(
         df_chunk, processed_count_chunk, fail_count_chunk, processed_tickers_chunk = run_scan(
             tickers=current_chunk,
             progress_callback=update_progress,
-            score_threshold=score_min,
+            store_all_scores=True,
+            price_date_range=(engine_start, end),
             price_source_info=price_info,
             partial_callback=save_partial_state,
             save_every=5,
@@ -1479,8 +1511,6 @@ def _execute_chunk(
     current_rows = st.session_state.get("partial_results") or []
     df_chunk = _apply_ticker_name_map(df_chunk, ticker_name_map)
     merged_df = _apply_ticker_name_map(_merge_result_rows(current_rows, df_chunk), ticker_name_map)
-    ratio = round(len(merged_df) / processed_total * 100, 1) if processed_total > 0 else 0
-    suggested, tune_msg = calc_suggested_threshold(score_min, ratio)
     merged_lookup = set(merged_processed_tickers)
     remaining_after_chunk = [ticker for ticker in tickers if ticker not in merged_lookup]
 
@@ -1494,7 +1524,7 @@ def _execute_chunk(
             _completed_state_updates(
                 merged_df, total, processed_total, fail_total, merged_processed_tickers, chunks,
                 scan_market, ticker_src, ticker_name_map, is_fallback, price_src, cache_date,
-                ratio, score_min, score_max, suggested, tune_msg, tickers,
+                score_min, score_max, tickers,
             ),
         )
         if completed:
@@ -1517,12 +1547,8 @@ def _execute_chunk(
             "scan_ticker_name_map": ticker_name_map,
             "scan_price_src": price_src,
             "scan_cache_date": cache_date,
-            "scan_ratio": ratio,
-            "scan_threshold_used": score_min,
             "scan_score_min": score_min,
             "scan_score_max": score_max,
-            "suggested_threshold": suggested,
-            "tune_msg": tune_msg,
             "scan_running": True,
             "scan_interrupted": False,
             "scan_stalled": False,
@@ -1638,8 +1664,20 @@ if _scan_completed_by_attempts:
     st.session_state["processed_tickers"] = _get_saved_processed_tickers()
     _resume_progress = _resume_total
 
+legacy_full_result = (
+    st.session_state.get("scan_mode") == "full"
+    and st.session_state.get("scan_result_schema") != FULL_RESULT_SCHEMA
+)
+if legacy_full_result and _resume_total and not _scan_completed_by_attempts:
+    scan_guard.invalidate(st.session_state)
+    st.session_state.update(
+        scan_running=False, chunk_executing=False, scan_interrupted=True, trigger_resume=False,
+    )
+    st.warning("이전 저장 형식의 전체 스캔은 이어서 실행할 수 없습니다. 전체 스캔을 새로 시작해 주세요.")
+
 show_resume_ui = (
-    bool(st.session_state.get("scan_all_tickers") or st.session_state.get("scan_tickers"))
+    not legacy_full_result
+    and bool(st.session_state.get("scan_all_tickers") or st.session_state.get("scan_tickers"))
     and _resume_total > 0
     and st.session_state.get("scan_interrupted") is True
     and st.session_state.get("scan_running") is False
@@ -1773,6 +1811,7 @@ if scan_start_clicked:
                           "scan_processed": processed_count,
                           "scan_fail": fail_count,
                           "scan_mode": "fast",
+                          "scan_result_schema": None,
                           "scan_fallback": False,
                           "scan_market": market_choice,
                           "scan_ticker_src": "PYKRX",
@@ -1902,21 +1941,18 @@ with _results_slot.container():
         df = _apply_ticker_name_map(display_df.copy(), st.session_state.get("scan_ticker_name_map", {}))
         display_score_min, display_score_max = _get_display_score_range()
         score_range_label = _score_range_label(display_score_min, display_score_max)
-        if mode == "full" and "점수" in df.columns:
-            df = df[(df["점수"] >= display_score_min) & (df["점수"] <= display_score_max)].copy()
+        full_scores = mode == "full" and st.session_state.get("scan_result_schema") == FULL_RESULT_SCHEMA
+        metric_errors = _metric_error_count(df)
+        if mode == "full":
+            df = _filter_score_range(df, display_score_min, display_score_max)
         scanned = st.session_state.get("scan_total", 0)
         processed = st.session_state.get("scan_processed", 0)
         fail = st.session_state.get("scan_fail", 0)
         is_fb = st.session_state.get("scan_fallback", False)
-        ratio = round(len(df) / processed * 100, 1) if processed > 0 else 0
-        used_score_min = st.session_state.get("scan_score_min", DEFAULT_FULL_THRESHOLD)
-        tune_msg = st.session_state.get("tune_msg", None)
-        if mode == "full" and tune_msg is not None:
-            # v11.8(UI-04): 저장된 권고는 스캔 시점의 '하한값 이상 전체' 기준이라 화면 범위·비율과 어긋남.
-            #               화면에 보이는 범위와 비율로 다시 계산한다.
-            _suggested_now, tune_msg = calc_suggested_threshold(display_score_min, ratio)
-            st.session_state["suggested_threshold"] = _suggested_now
-            used_score_min = display_score_min
+        ratio = _candidate_ratio(len(df), processed + metric_errors if full_scores else processed)
+        suggested, tune_msg = (None, None)
+        if mode == "full":
+            suggested, tune_msg = calc_suggested_threshold(display_score_min, ratio)
         found = len(df)
         market = st.session_state.get("scan_market", "KOSPI")
         ticker_src = st.session_state.get("scan_ticker_src", "-")
@@ -1936,6 +1972,14 @@ with _results_slot.container():
         col3.metric("실패/스킵", f"{int(fail or 0):,}개")
         col4.metric("박스권 후보", f"{found:,}개", delta=f"비율 {ratio}%", delta_color="off", delta_arrow="off")
 
+        if mode == "full" and not full_scores:
+            st.warning("이전 저장 형식의 결과입니다. 최초 하한보다 낮은 후보를 보려면 새 전체 스캔이 필요합니다.")
+        if metric_errors:
+            st.warning(
+                f"부가 지표 오류 {metric_errors}개는 실패/스킵에 포함됩니다. "
+                "계산된 점수는 보존하며, 후보 비율의 분모는 점수가 있는 종목 수입니다."
+            )
+
         if tune_msg and not _is_partial:
             if mode == "full" and ratio > RATIO_HIGH:
                 # UI-04: 굵게(**) 뒤에 바로 한글이 붙으면 별표가 그대로 보이므로 띄어 쓰고,
@@ -1951,8 +1995,8 @@ with _results_slot.container():
                 if distribution_rows:
                     st.dataframe(pd.DataFrame(distribution_rows), width="stretch", hide_index=True)
             else:
-                suggested = st.session_state.get("suggested_threshold", used_score_min)
-                st.info(f"ℹ️ {tune_msg}\n\n하한값(score_min)을 **{suggested}**으로 조정 후 재스캔하세요.")
+                action = "조정하세요." if full_scores else "조정 후 재스캔하세요."
+                st.info(f"ℹ️ {tune_msg}\n\n하한값(score_min)을 **{suggested}**으로 {action}")
 
         if st.session_state.get("scan_interrupted") is True and not st.session_state.get("scan_stalled"):
             st.error("스캔 중 오류 발생 — 아래는 저장된 부분 결과입니다.")
@@ -2044,7 +2088,10 @@ with _results_slot.container():
                                 st.caption(_box_label(score))
                                 if row.get("_recent_rejected", False):
                                     st.caption("최근 검증: 박스권 아님")
-                                st.write(f"{row['돌파신호']}")
+                                if pd.notna(row["돌파신호"]):
+                                    st.write(f"{row['돌파신호']}")
+                                if row.get(METRIC_ERROR_COLUMN):
+                                    st.caption(f"부가 지표 오류: {row[METRIC_ERROR_COLUMN]}")
                                 st.write(f"🧠 {row['이유']}")
 
             st.divider()
@@ -2088,13 +2135,22 @@ with _results_slot.container():
                     st.markdown(f"**판단** &nbsp; {box_label}")
                     st.caption("[검증용] — 알고리즘 기준 임시 분류")
 
-                with st.spinner("차트 불러오는 중..."):
-                    chart_df = get_price_chart(
-                        ticker_code,
-                        days=analysis_days,
-                        market=market,
-                        ticker_name=selected_name,
-                    )
+                chart_key = (st.session_state.get("scan_id"), market, ticker_code, analysis_days)
+                cached_chart = st.session_state.get("full_scan_chart") if full_scores else None
+                if cached_chart is not None and cached_chart[0] == chart_key:
+                    _, chart_df, st.session_state["chart_meta"] = cached_chart
+                else:
+                    with st.spinner("차트 불러오는 중..."):
+                        chart_df = get_price_chart(
+                            ticker_code,
+                            days=analysis_days,
+                            market=market,
+                            ticker_name=selected_name,
+                        )
+                    if full_scores:
+                        st.session_state["full_scan_chart"] = (
+                            chart_key, chart_df, st.session_state.get("chart_meta", {}),
+                        )
                 chart_meta = st.session_state.get("chart_meta", {})
                 with st.expander("차트 데이터 로그", expanded=False):
                     st.caption(f"chart_source: {chart_meta.get('chart_source', '-')}")

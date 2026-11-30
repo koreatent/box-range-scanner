@@ -338,8 +338,26 @@ def _get_ticker_name(ticker):
 # 4. 메인 스캔
 # ══════════════════════════════════════════════════════════════
 
+METRIC_ERROR_COLUMN = "부가 지표 오류"
+
+
+def _full_result_metrics(df):
+    errors = []
+    try:
+        signal = get_breakout_signal(df)
+    except Exception:
+        signal = None
+        errors.append("돌파신호")
+    try:
+        volume = int(df["거래량"].iloc[-1])
+    except Exception:
+        volume = None
+        errors.append("거래량")
+    return signal, volume, ", ".join(errors)
+
+
 def run_scan(tickers=None, progress_callback=None, score_threshold=0, price_source_info=None,
-             partial_callback=None, save_every=10):
+             partial_callback=None, save_every=10, *, store_all_scores=False, price_date_range=None):
     """
     박스권 스캔 실행
     반환: (DataFrame, processed_count, fail_count, processed_tickers)
@@ -348,20 +366,26 @@ def run_scan(tickers=None, progress_callback=None, score_threshold=0, price_sour
         threshold 통과 여부와 무관하게, 실제 스캔 처리가 끝난 ticker 목록
         실패/skip ticker도 포함하여 resume 시 중복 재스캔을 방지
 
+    store_all_scores:
+        점수 계산에 성공한 종목을 모두 저장. 부가 지표 실패 시 점수와 오류 항목을
+        저장하고 실패로 1회 집계. 기본 호출의 하한 및 결과 계약은 유지.
+
     partial_callback(partial_rows, processed_count, fail_count, current_index, total, processed_tickers)
         → save_every 종목 처리마다 호출 (중간 저장용)
     """
     if tickers is None:
         tickers = FALLBACK_KOSPI
 
-    start = _get_date(120)
-    end   = _get_date(1)
+    start, end = price_date_range if price_date_range is not None else (_get_date(120), _get_date(1))
 
     if price_source_info is None:
         price_source_info = get_price_source_for_scan(tickers, start, end)
 
     fetch_fn        = price_source_info["fetch_fn"]
     total           = len(tickers)
+    columns = ["종목코드", "종목명", "점수", "거래량", "이유", "돌파신호"]
+    if store_all_scores:
+        columns.append(METRIC_ERROR_COLUMN)
     results         = []
     fail_count      = 0
     processed_count = 0
@@ -378,20 +402,25 @@ def run_scan(tickers=None, progress_callback=None, score_threshold=0, price_sour
             elif not {"종가","고가","저가"}.issubset(set(df.columns)):
                 fail_count += 1
             else:
-                # v11.7: 분석이 끝까지 성공한 뒤에만 정상 처리로 집계
-                # (이전엔 먼저 +1 한 뒤 분석 예외 시 실패도 +1 → 1종목 2회 집계)
                 score, reason = analyze_box(df)
-                row = None
-                if score >= score_threshold:
-                    signal = get_breakout_signal(df)
-                    volume = int(df['거래량'].iloc[-1]) if '거래량' in df.columns else 0
+                metric_error = ""
+                if store_all_scores or score >= score_threshold:
+                    if store_all_scores:
+                        signal, volume, metric_error = _full_result_metrics(df)
+                    else:
+                        signal = get_breakout_signal(df)
+                        volume = int(df['거래량'].iloc[-1]) if '거래량' in df.columns else 0
                     row = {
                         "종목코드": t, "종목명": name, "점수": score,
                         "거래량": volume, "이유": reason, "돌파신호": signal,
                     }
-                processed_count += 1
-                if row is not None:
+                    if store_all_scores:
+                        row[METRIC_ERROR_COLUMN] = metric_error
                     results.append(row)
+                if metric_error:
+                    fail_count += 1
+                else:
+                    processed_count += 1
         except Exception:
             fail_count += 1
         processed_tickers.append(t)
@@ -409,7 +438,7 @@ def run_scan(tickers=None, progress_callback=None, score_threshold=0, price_sour
 
     if not results:
         return (
-            pd.DataFrame(columns=["종목코드","종목명","점수","거래량","이유","돌파신호"]),
+            pd.DataFrame(columns=columns),
             processed_count,
             fail_count,
             processed_tickers,

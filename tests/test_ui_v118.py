@@ -195,6 +195,7 @@ def test_ux02_waits_for_previous_run_then_marks_stalled(fake_market, app_path):
     state = {}
     token = scan_guard.begin(state)                       # 느린 조회 중인 이전 실행 흉내
     at.session_state["scan_mode"] = "full"
+    at.session_state["scan_result_schema"] = "full-scores-v1"
     at.session_state["scan_all_tickers"] = fake_market.tickers
     at.session_state["scan_total"] = 250
     at.session_state["processed_tickers"] = fake_market.tickers[:100]
