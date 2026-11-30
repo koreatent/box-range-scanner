@@ -7,6 +7,9 @@ streamlit_app.py — v11.8
           UI-01 이어달리기 안내·상태 패널·실행 영역·결과 영역을 각각 슬롯 하나로 묶음.
                 스캔 실행 중에는 결과 슬롯을 '현재 스캔 부분 결과' 표 하나로 덮어써 이전 스캔 잔상 제거
           UX-02 상단 상태 패널(현재 chunk·진행·상태)을 실행 중 실시간 갱신
+                화면 조작 직후 이전 실행이 토큰을 반납할 때까지 최대 30초 기다린 뒤 멈춤 확인
+                (fastReruns로 새 실행이 먼저 시작돼 '스캔 중'으로 굳던 현상, 실전 V2 관찰·로컬 재현)
+                실행 시작 시 멈춤 경고·이어달리기 버튼 내림
           UI-03 데이터 소스 안내에 실제 단계 표시(진행 중/멈춤/중단/완료), 상태 '멈춤' 표기
           UI-04 마크다운 물결표 이스케이프, 굵게 표시 뒤 한글 붙음 수정, 권고 문구를 화면 범위·비율로 재계산
           UI-05 지표 값 천 단위 구분, 후보 비율은 보조 줄로 분리
@@ -67,6 +70,7 @@ streamlit_app.py — v11.8
 """
 
 import os
+import time
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -1582,6 +1586,29 @@ else:
     score_max = 100
 
 # ── 복구/이어달리기 화면 ─────────────────────────────────────
+# v11.8(UX-02): 화면 조작으로 새 실행이 시작되면 Streamlit(fastReruns)은 이전 실행에 중지를 요청하지만,
+#   이전 실행은 느린 시세 조회가 끝나 다음 확인 지점에 닿아야 멈추고 토큰을 반납한다.
+#   그 전에 멈춤 확인을 하면 '아직 실행 중'으로 보여 화면이 '스캔 중'으로 굳는다(실전 V2에서 관찰, 로컬 재현).
+#   토큰이 살아 있고 진행 갱신이 최근이면, 이전 실행이 반납할 때까지 잠시 기다린 뒤 확인한다.
+PREV_RUN_WAIT_SECONDS = 30
+
+
+def _wait_for_previous_run_to_release():
+    ss = st.session_state
+    token = ss.get("scan_exec_token")
+    if not ss.get("chunk_executing") or not scan_guard.is_live(token):
+        return
+    age = scan_guard.heartbeat_age(ss)
+    if age is None or age > scan_guard.STALL_SECONDS:
+        return  # 오래 갱신이 없으면 기존 멈춤 판정에 맡김
+    deadline = time.time() + PREV_RUN_WAIT_SECONDS
+    with st.spinner("이전 실행을 정리하는 중입니다… (처리 중이던 종목 조회가 끝나면 멈춤 여부를 확인합니다)"):
+        while time.time() < deadline and scan_guard.is_live(token):
+            time.sleep(0.2)
+
+
+_wait_for_previous_run_to_release()
+
 # v11.7: 실행 중 표시인데 그 실행이 이미 끊겼으면(화면 재실행·중지 등) 멈춤 의심으로 전환
 if scan_guard.detect_stall(st.session_state):
     scan_guard.mark_stalled(st.session_state)
@@ -1821,6 +1848,7 @@ if _exec_request:
     # 실행 중: 상태 패널은 실시간 갱신용, 결과 슬롯은 '현재 스캔 부분 결과' 단일 요소로 덮어씀
     _render_scan_status_panel(is_running=True, slot=_status_slot)
     _render_scanning_results(_results_slot)
+    _resume_slot.empty()  # 재개·새 스캔 실행 중에는 멈춤 경고·이어달리기 버튼을 내린다
     _exec_slot_used = True
     with _exec_slot.container():
         if _exec_request == "start":

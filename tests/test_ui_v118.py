@@ -182,3 +182,35 @@ def test_app_result_scores_equal_engine_scores(fake_market, app_path):
     ).sort_values("종목코드").reset_index(drop=True)
     assert app_rows["종목코드"].tolist() == expected["종목코드"].tolist()
     assert app_rows["점수"].astype(int).tolist() == expected["점수"].astype(int).tolist()
+
+
+# ── UX-02: 화면 조작 직후 이전 실행이 아직 토큰을 반납하지 못한 경우 ──────────
+def test_ux02_waits_for_previous_run_then_marks_stalled(fake_market, app_path):
+    """fastReruns로 새 실행이 먼저 시작돼도, 이전 실행이 반납하면 '스캔 중' 고정 대신 멈춤+이어달리기로 넘어간다."""
+    import threading
+    import time as _time
+    from modules import scan_guard
+
+    at = _open(app_path)
+    state = {}
+    token = scan_guard.begin(state)                       # 느린 조회 중인 이전 실행 흉내
+    at.session_state["scan_mode"] = "full"
+    at.session_state["scan_all_tickers"] = fake_market.tickers
+    at.session_state["scan_total"] = 250
+    at.session_state["processed_tickers"] = fake_market.tickers[:100]
+    at.session_state["scan_processed"] = 90
+    at.session_state["scan_fail"] = 10
+    at.session_state["partial_results"] = []
+    at.session_state["scan_running"] = True
+    at.session_state["chunk_executing"] = True
+    at.session_state["scan_exec_token"] = token
+    at.session_state["scan_heartbeat"] = state["scan_heartbeat"]
+    threading.Timer(1.5, scan_guard.end, args=(token,)).start()   # 1.5초 뒤 이전 실행이 멈추며 반납
+    t0 = _time.time()
+    at.run()
+    assert _time.time() - t0 >= 1.4                       # 반납될 때까지 기다렸음
+    assert at.session_state["scan_stalled"] is True
+    assert [b for b in at.button if "이어서 스캔 재개" in b.label]
+    [b for b in at.button if "이어서 스캔 재개" in b.label][0].click().run()
+    assert at.session_state["scan_processed"] + at.session_state["scan_fail"] == 250
+    assert at.session_state["scan_current_status"] == "스캔 완료"
