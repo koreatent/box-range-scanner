@@ -171,6 +171,7 @@ def test_heartbeat_timeout_marks_stalled(fake_market, app_path):
     with scan_guard._LOCK:
         scan_guard._LIVE[token] = 0
     at.session_state["scan_mode"] = "full"
+    at.session_state["scan_result_schema"] = "full-scores-v1"
     at.session_state["scan_all_tickers"] = fake_market.tickers
     at.session_state["scan_total"] = 250
     at.session_state["processed_tickers"] = fake_market.tickers[:100]
