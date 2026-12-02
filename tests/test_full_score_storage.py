@@ -57,7 +57,11 @@ def test_range_expansion_matches_fresh_scan_without_price_requests(monkeypatch, 
     scores = [55] * 127 + [60] * 103 + [75] * 111 + [80] * 7 + [0, 100] + [45] * 585
     _fixed_market(monkeypatch, fake_market, scores)
     chart_calls = []
-    monkeypatch.setattr(krx_api, "fetch_krx_price_history", lambda *args, **kw: chart_calls.append(args))
+    def chart(*args, **kwargs):
+        chart_calls.append(args)
+        return _chart_data()
+
+    monkeypatch.setattr(krx_api, "fetch_krx_price_history", chart)
     if scanner._KRX_AVAILABLE:
         monkeypatch.setattr(scanner.krx_stock, "get_market_ohlcv_by_date", lambda *a, **kw: None)
     at = _open(app_path)
@@ -228,3 +232,72 @@ def test_fast_scan_keeps_legacy_engine_and_candidate_contract(monkeypatch, fake_
     assert ERROR not in at.session_state["result"]
     assert set(_candidate_table(at)["점수"]) == {0, 55, 100}
     assert fake_market.calls == 3
+    assert not any("개 기준" in caption.value for caption in at.caption)
+
+
+def _chart_data():
+    return pd.DataFrame(
+        {"시가": [10, 11], "고가": [12, 13], "저가": [9, 10], "종가": [11, 12]},
+        index=pd.date_range("2026-11-26", periods=2),
+    )
+
+
+@pytest.mark.parametrize("empty_chart", [None, pd.DataFrame()], ids=["none", "empty"])
+def test_failed_chart_is_retried_for_same_selection_and_success_is_cached(
+    monkeypatch, fake_market, app_path, empty_chart
+):
+    _fixed_market(monkeypatch, fake_market, [65] * 12)
+    calls = []
+
+    def chart(code, **kwargs):
+        calls.append(code)
+        return empty_chart if len(calls) == 1 else _chart_data()
+
+    monkeypatch.setitem(sys.modules, "chart_test_stub", SimpleNamespace(get_price_chart=chart))
+    source = Path(app_path)
+    source.write_text(source.read_text().replace(
+        'st.title("박스권 스캐너 컨트롤룸")',
+        'from chart_test_stub import get_price_chart\nst.title("박스권 스캐너 컨트롤룸")',
+    ))
+    at = _start(_open(app_path))
+    picker = _chart_picker(at)
+    selected = picker.options[1]
+    picker.select(selected).run()
+    assert len(calls) == 1
+    assert "full_scan_chart" not in at.session_state
+    assert any("차트 데이터를 불러올 수 없습니다" in warning.value for warning in at.warning)
+
+    at.run()
+    assert _chart_picker(at).value == selected
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert at.get("plotly_chart")
+    assert not any("차트 데이터를 불러올 수 없습니다" in warning.value for warning in at.warning)
+
+    at.run()
+    assert len(calls) == 2
+    assert at.get("plotly_chart")
+    assert not at.exception
+
+
+def test_candidate_ratio_displays_actual_full_scan_denominator(monkeypatch, fake_market, app_path):
+    _fixed_market(
+        monkeypatch, fake_market, [95, 90, 85, 75, 70, 65, 40, 30, 20, 10],
+        bad_volume={"000001", "000003"}, missing={"000010"},
+    )
+
+    def signal(df):
+        if df["종가"].iat[0] == 90:
+            raise ValueError("signal")
+        return "○ 중립"
+
+    monkeypatch.setattr(scanner, "get_breakout_signal", signal)
+    at = _open(app_path)
+    at.sidebar.slider[0].set_value((60, 100)).run()
+    _start(at)
+    _assert_clean_completion(at, 10)
+    assert (at.session_state["scan_processed"], at.session_state["scan_fail"]) == (6, 4)
+    assert len(at.session_state["result"]) == 9
+    candidate = next(metric for metric in at.metric if metric.label == "박스권 후보")
+    assert candidate.value == "6개"
+    assert candidate.delta == "비율 66.7%"
+    assert any(caption.value == "점수 9개 기준" for caption in at.caption)

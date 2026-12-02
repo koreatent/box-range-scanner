@@ -1949,7 +1949,8 @@ with _results_slot.container():
         processed = st.session_state.get("scan_processed", 0)
         fail = st.session_state.get("scan_fail", 0)
         is_fb = st.session_state.get("scan_fallback", False)
-        ratio = _candidate_ratio(len(df), processed + metric_errors if full_scores else processed)
+        ratio_denominator = processed + metric_errors if full_scores else processed
+        ratio = _candidate_ratio(len(df), ratio_denominator)
         suggested, tune_msg = (None, None)
         if mode == "full":
             suggested, tune_msg = calc_suggested_threshold(display_score_min, ratio)
@@ -1971,6 +1972,9 @@ with _results_slot.container():
         col2.metric("정상 처리", f"{int(processed or 0):,}개")
         col3.metric("실패/스킵", f"{int(fail or 0):,}개")
         col4.metric("박스권 후보", f"{found:,}개", delta=f"비율 {ratio}%", delta_color="off", delta_arrow="off")
+        if mode == "full":
+            denominator_label = "점수" if full_scores else "정상 처리"
+            col4.caption(f"{denominator_label} {ratio_denominator:,}개 기준")
 
         if mode == "full" and not full_scores:
             st.warning("이전 저장 형식의 결과입니다. 최초 하한보다 낮은 후보를 보려면 새 전체 스캔이 필요합니다.")
@@ -2137,7 +2141,12 @@ with _results_slot.container():
 
                 chart_key = (st.session_state.get("scan_id"), market, ticker_code, analysis_days)
                 cached_chart = st.session_state.get("full_scan_chart") if full_scores else None
-                if cached_chart is not None and cached_chart[0] == chart_key:
+                if (
+                    cached_chart is not None
+                    and cached_chart[0] == chart_key
+                    and cached_chart[1] is not None
+                    and not cached_chart[1].empty
+                ):
                     _, chart_df, st.session_state["chart_meta"] = cached_chart
                 else:
                     with st.spinner("차트 불러오는 중..."):
@@ -2147,7 +2156,7 @@ with _results_slot.container():
                             market=market,
                             ticker_name=selected_name,
                         )
-                    if full_scores:
+                    if full_scores and chart_df is not None and not chart_df.empty:
                         st.session_state["full_scan_chart"] = (
                             chart_key, chart_df, st.session_state.get("chart_meta", {}),
                         )
