@@ -1,5 +1,10 @@
-streamlit
-pandas
+# COMPAT-02: match the Streamlit Cloud versions installed after the PyArrow replacement.
+# The Python version is selected in Streamlit Cloud settings.
+streamlit==1.68.0
+pandas==2.3.3
+numpy==2.5.5
+pyarrow==24.0.0
+certifi==2026.11.20
 plotly
 requests
 python-dotenv
