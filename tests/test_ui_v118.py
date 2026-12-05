@@ -89,7 +89,8 @@ def test_ui01_resume_keeps_saved_partial_rows(fake_market, app_path):
 def test_ui03_completed_screen_says_completed_not_scanning(fake_market, app_path):
     at = _start(_open(app_path))
     assert _metric(at, "상태").value == "완료"
-    assert _metric(at, "현재 진행").value == "250 / 250"
+    assert _metric(at, "처리 완료").value == "250"
+    assert any("250 / 250건" in caption.value for caption in at.caption)
     badge = [t for t in _markdown_texts(at) if "정상 수집" in t]
     assert badge and "스캔 완료" in badge[0]
     assert not any("스캔 중" in t or "스캔 진행 중" in t for t in _markdown_texts(at))
@@ -121,12 +122,11 @@ def test_ui04_recommendation_matches_shown_range_and_ratio(fake_market, app_path
     lo, hi = score_range
     at = _start(_open(app_path, score_range))
     shown_ratio = _metric(at, "박스권 후보").delta.replace("비율 ", "")
-    advice = [t for t in _markdown_texts(at) if "후보 비율" in t and ("권고" in t or "설정 범위" in t)]
+    advice = [t for t in _markdown_texts(at) if "후보 비율" in t and ("권고" in t or "현재 조회 범위의 후보" in t)]
     assert advice, "후보 비율이 목표를 넘으면 권고 문구가 나와야 함"
+    assert any(f"현재 조회 범위 {lo}\\~{hi}점" in el.value for el in at.caption)
     for t in advice:
         assert shown_ratio in t                                     # 화면 비율과 같은 숫자
-        if "설정 범위" in t:
-            assert f"{lo}\\~{hi}점" in t                            # 실제 설정 범위
         assert "40\\~80점" not in t or (lo, hi) == (40, 80)         # 예전 고정 문구 제거
 
 

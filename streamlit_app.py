@@ -73,8 +73,10 @@ streamlit_app.py — v11.9
 import os
 import time
 import uuid
+from contextlib import nullcontext
 from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import streamlit as st
 import pandas as pd
@@ -89,7 +91,7 @@ from box_range_scanner import (
     get_price_source_for_scan,
     run_scan,
 )
-from modules import scan_guard
+from modules import scan_guard, scan_observation
 
 try:
     import FinanceDataReader as fdr
@@ -107,6 +109,8 @@ RATIO_HIGH = 20.0
 RATIO_LOW = 10.0
 CHUNK_SIZE = 100
 FULL_RESULT_SCHEMA = "full-scores-v1"
+KST = ZoneInfo("Asia/Seoul")
+PRICE_DELAY_HINT = "첫 종목의 시세 데이터 수집은 오래 걸릴 수 있으며, 수집 중에는 화면 갱신이 잠시 지연될 수 있습니다."
 
 if "trigger_resume" not in st.session_state:
     st.session_state["trigger_resume"] = False
@@ -135,7 +139,7 @@ except ImportError:
     _KRX_AVAILABLE = False
 
 try:
-    from modules.krx_api import fetch_krx_daily_trade, fetch_krx_price_history
+    from modules.krx_api import daily_trade_cache_size, fetch_krx_daily_trade, fetch_krx_price_history
 
     _KRX_OPEN_API_AVAILABLE = True
 except ImportError:
@@ -462,28 +466,6 @@ def calc_suggested_threshold(current, ratio):
     return current, None
 
 
-def _short_scan_status(status):
-    status = str(status or "")
-    status_lower = status.lower()
-    if "완료" in status:
-        return "완료"
-    if "오류" in status or "확인필요" in status:
-        return "확인필요"
-    if "멈춤" in status:
-        return "멈춤"
-    if "중단" in status:
-        return "중단"
-    if "가격" in status or "확인" in status:
-        return "확인중"
-    if "다음" in status or "이어" in status or "chunk" in status_lower:
-        return "이어달림"
-    if "준비" in status or "새 스캔" in status:
-        return "준비중"
-    if "진행" in status or "스캔" in status:
-        return "스캔중"
-    return status if status else "-"
-
-
 def _scan_completed_for_status():
     total = int(st.session_state.get("scan_total", 0) or 0)
     return (
@@ -506,38 +488,45 @@ def _render_scan_status_panel(is_running, slot):
         _render_scan_status_panel_body(is_running)
 
 
-def _update_live_panel(chunk_no, chunk_total, progress, total):
-    if not _LIVE_PANEL:
-        return
-    _LIVE_PANEL["chunk"].metric("현재 chunk", f"{chunk_no} / {chunk_total}")
-    _LIVE_PANEL["progress"].metric("현재 진행", f"{progress:,} / {total:,}")
-    _LIVE_PANEL["state"].metric("상태", "스캔중")
+def _render_live_metrics(chunk, chunks, processed, total, saved, source, state):
+    _LIVE_PANEL["chunk"].metric("현재 묶음", str(chunk) if chunks else "—")
+    _LIVE_PANEL["chunk_detail"].caption(f"{chunk} / {chunks} 묶음" if chunks else "목록 수집 중")
+    _LIVE_PANEL["progress"].metric("처리 완료", f"{processed:,}" if total else "—")
+    if total:
+        _LIVE_PANEL["progress_detail"].caption(f"{processed:,} / {total:,}건")
+        _LIVE_PANEL["saved"].caption(f"중간 저장 완료: {saved:,} / {total:,}건 (5종목 단위)")
+    else:
+        _LIVE_PANEL["progress_detail"].caption("목록 수집 중")
+        _LIVE_PANEL["saved"].empty()
+    _LIVE_PANEL["source"].metric("가격 소스", source)
+    _LIVE_PANEL["state"].metric("상태", state)
 
 
 def _render_scan_status_panel_body(is_running):
-    status = st.session_state.get("scan_current_status", "스캔 진행 중" if is_running else "스캔 완료")
-    status_cols = st.columns(4)
-    chunk_ph = status_cols[0].empty()
-    progress_ph = status_cols[1].empty()
-    chunk_ph.metric(
-        "현재 chunk",
-        f"{st.session_state.get('scan_current_chunk', 0)} / {st.session_state.get('scan_chunk_total', 0)}",
+    ss = st.session_state
+    total = int(ss.get("scan_total", 0) or 0)
+    saved = len(_get_saved_processed_tickers())
+    source_history = ss.get("scan_chunk_sources", {})
+    sources = {source for chunk_sources in source_history.values() for source in chunk_sources}
+    source = ss.get("scan_price_src", "-")
+    if not is_running and len(sources) > 1:
+        source = "혼합"
+    chunk_col, progress_col, source_col, state_col = st.columns(4)
+    _LIVE_PANEL.update(
+        chunk=chunk_col.empty(), chunk_detail=chunk_col.empty(),
+        progress=progress_col.empty(), progress_detail=progress_col.empty(), saved=progress_col.empty(),
+        source=source_col.empty(), state=state_col.empty(),
     )
-    progress_ph.metric(
-        "현재 진행",
-        f"{int(st.session_state.get('scan_progress', 0) or 0):,} / {int(st.session_state.get('scan_total', 0) or 0):,}",
+    _render_live_metrics(
+        ss.get("scan_current_chunk", 0), ss.get("scan_chunk_total", 0),
+        saved, total, saved, source, "분석 중" if total and is_running else "목록 수집" if is_running else "완료",
     )
-    status_cols[2].metric("가격 소스", st.session_state.get("scan_price_src", "-"))
-    state_ph = status_cols[3].empty()
-    state_ph.metric("상태", _short_scan_status(status))
-    if is_running:
-        _LIVE_PANEL.update({"chunk": chunk_ph, "progress": progress_ph, "state": state_ph})
+    if not is_running and sources:
+        st.caption("묶음별 가격 소스: " + ", ".join(
+            f"{chunk}번 {' → '.join(chunk_sources)}" for chunk, chunk_sources in sorted(source_history.items())
+        ))
 
-    current_name = st.session_state.get("scan_current_ticker", "-")
-    current_code = st.session_state.get("scan_current_ticker_code", "-")
     if is_running:
-        if current_name and current_name != "-":
-            st.caption(f"현재 처리 종목: {current_name} ({current_code})")
         age = scan_guard.heartbeat_age(st.session_state)
         if age is not None and age > scan_guard.STALL_SECONDS:
             st.warning(f"마지막 진행 갱신 후 {int(age)}초 경과 — 멈춤 의심. 화면을 새로 조작하면 이어달리기를 선택할 수 있습니다.")
@@ -560,13 +549,8 @@ def _render_scanning_results(slot):
     if "점수" in df.columns:
         df = df.sort_values("점수", ascending=False).reset_index(drop=True)
     df = _format_candidate_table(df)
-    slot.dataframe(
-        df,
-        width="stretch",
-        hide_index=True,
-        height=320,
-        column_config=_candidate_column_config(),
-    )
+    with slot.container():
+        st.dataframe(df, width="stretch", hide_index=True, height=320, column_config=_candidate_column_config())
 
 
 def _score_band_distribution(df, denominator):
@@ -809,11 +793,17 @@ def _render_price_flow_chart(chart_df):
     st.plotly_chart(fig, width="stretch", config={"displayModeBar": False})
 
 
-def _render_candidate_table(df):
+def _render_candidate_table(df, mobile_hint=False):
     table_df = _format_candidate_table(df)
     if table_df.empty:
         st.info("표시할 후보가 없습니다.")
         return
+    if mobile_hint:
+        st.html(
+            '<style>.candidate-scroll-hint{display:none}'
+            '@media(max-width:600px){.candidate-scroll-hint{display:block}}</style>'
+            '<p class="candidate-scroll-hint">표를 좌우로 스크롤해서 나머지 열을 확인할 수 있습니다.</p>'
+        )
     st.dataframe(
         table_df,
         width="stretch",
@@ -936,8 +926,36 @@ def _build_chunks(tickers):
     return [tickers[i : i + CHUNK_SIZE] for i in range(0, len(tickers), CHUNK_SIZE)]
 
 
-def _chart_option_label(row):
-    return f"{row['종목명']} / {str(row['종목코드']).zfill(6)} / {row['점수']}점"
+def _sync_chart_selection(scope):
+    code = st.session_state["_w_chart_code"]
+    st.session_state["chart_selection"] = (scope, code) if code else None
+
+
+def _chart_scope():
+    ss = st.session_state
+    return (ss.get("scan_id"), ss.get("scan_market"), ss.get("scan_mode"))
+
+
+def _chart_picker(rows):
+    scope = _chart_scope()
+    selection = st.session_state.get("chart_selection")
+    code = selection[1] if selection and selection[0] == scope else ""
+    if code and code not in rows:
+        st.caption("선택한 종목이 현재 조회 범위에서 제외되어 차트 선택을 해제했습니다.")
+        code = ""
+    if not code:
+        st.session_state["chart_selection"] = None
+    if not rows:
+        return ""
+    if st.session_state.get("_w_chart_code") != code:
+        st.session_state["_w_chart_code"] = code
+    return st.selectbox(
+        "차트 볼 종목 선택", ["", *rows], key="_w_chart_code",
+        format_func=lambda ticker: (
+            f"{ticker} · {rows[ticker]['종목명']} ({rows[ticker]['점수']}점)" if ticker else "선택하세요"
+        ),
+        on_change=_sync_chart_selection, args=(scope,),
+    )
 
 
 def _md_escape(text):
@@ -1008,6 +1026,23 @@ def _get_display_score_range():
     score_min = max(0, min(100, score_min))
     score_max = max(score_min, min(100, score_max))
     return score_min, score_max
+
+
+def _scan_range_caption(*, compact=False):
+    current = _score_range_label(*_get_display_score_range())
+    start = _score_range_label(
+        st.session_state.get("scan_score_min", DEFAULT_SCORE_MIN),
+        st.session_state.get("scan_score_max", DEFAULT_SCORE_MAX),
+    )
+    start_label = "시작" if compact else "시작 범위"
+    return f"현재 조회 범위 {current} · {start_label} {start}"
+
+
+def _sync_score_range():
+    bounds = tuple(st.session_state["_w_score_range"])
+    if bounds != st.session_state["ui_score_range"]:
+        st.session_state["ui_score_range"] = bounds
+        st.session_state["_range_changed"] = True
 
 
 def _filter_score_range(df, score_min, score_max):
@@ -1084,13 +1119,17 @@ def _clear_partial_state():
         "suggested_threshold": DEFAULT_FULL_THRESHOLD,
         "scan_score_min": DEFAULT_SCORE_MIN,
         "scan_score_max": DEFAULT_SCORE_MAX,
-        "ui_score_range": (DEFAULT_SCORE_MIN, DEFAULT_SCORE_MAX),
         "trigger_resume": False,
         "trigger_clear": False,
         "current_chunk_index": 0,
         "chunk_executing": False,
         "scan_stalled": False,
         "scan_integrity_errors": [],
+        "scan_chunk_sources": {},
+        "scan_request": None,
+        "scan_transition": None,
+        "scan_chunk_finished": None,
+        "chart_selection": None,
     }.items():
         st.session_state[key] = val
     scan_guard.invalidate(st.session_state)
@@ -1141,6 +1180,11 @@ def _reset_scan_state_for_new_scan():
         "scan_stalled",
         "scan_integrity_errors",
         "scan_heartbeat",
+        "scan_chunk_sources",
+        "scan_request",
+        "scan_transition",
+        "scan_chunk_finished",
+        "chart_selection",
     ]
     scan_guard.invalidate(st.session_state)
     for key in keys_to_clear:
@@ -1164,15 +1208,23 @@ def _prepare_new_full_scan_start(days):
     st.session_state["scan_current_ticker"] = "-"
     st.session_state["scan_current_ticker_code"] = "-"
     st.session_state["scan_current_status"] = "새 스캔 준비"
+    st.session_state["scan_id"] = uuid.uuid4().hex
 
 
-def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90):
+def _observe_scan(market, chunk, request, phase, counts):
+    return scan_observation.observe(
+        st.session_state.get("scan_id"), market, chunk, request, phase, counts,
+        daily_trade_cache_size if _KRX_OPEN_API_AVAILABLE else lambda: 0,
+    )
+
+
+def _run_full_scan(scan_market, score_min, score_max=None, request="start", days=90):
     """전체 스캔 실행/재개 공통 루틴"""
-    if not resume:
+    if request == "start":
         if score_max is None:
             score_max = DEFAULT_SCORE_MAX
 
-        with st.spinner(f"{scan_market} 종목 목록 수집 중..."):
+        with _observe_scan(scan_market, None, request, "ticker_list", lambda: (0, 0)), st.spinner(f"{scan_market} 종목 목록 수집 중..."):
             ticker_result = get_market_tickers(scan_market)
 
         tickers = ticker_result["tickers"]
@@ -1197,7 +1249,7 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
             return
 
         total = len(tickers)
-        st.info(f"{scan_market} {total}개 종목 스캔 시작 (조회 시작 범위: {_score_range_label(score_min, score_max)})")
+        st.info(f"{scan_market} {total}개 종목 스캔 시작")
 
         st.session_state.update(
             {
@@ -1227,7 +1279,6 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
                 "scan_progress": 0,
                 "scan_interrupted": False,
                 "current_chunk_index": 0,
-                "scan_id": uuid.uuid4().hex,
                 "scan_stalled": False,
                 "scan_integrity_errors": [],
             }
@@ -1299,7 +1350,7 @@ def _run_full_scan(scan_market, score_min, score_max=None, resume=False, days=90
         _execute_chunk(
             exec_token, tickers, chunks, current_chunk, current_chunk_index, total,
             processed_tickers_base, partial_rows, ticker_name_map, ticker_src, ticker_cache_date,
-            is_fallback, scan_market, score_min, score_max, days, resume,
+            is_fallback, scan_market, score_min, score_max, days, request,
         )
     finally:
         # 정상 종료·예외·Streamlit 재실행 중단(BaseException) 모두 여기서 '살아 있는 실행'에서 뺀다.
@@ -1331,6 +1382,7 @@ def _completed_state_updates(
         "scan_stalled": False,
         "chunk_executing": False,
         "scan_current_status": "스캔 완료",
+        "scan_chunk_finished": True,
         "scan_current_chunk": len(chunks),
         "scan_chunk_total": len(chunks),
         "scan_current_ticker": "-",
@@ -1357,19 +1409,11 @@ def _check_count_integrity(processed_total, fail_total, processed_tickers):
 def _execute_chunk(
     exec_token, tickers, chunks, current_chunk, current_chunk_index, total,
     processed_tickers_base, partial_rows, ticker_name_map, ticker_src, ticker_cache_date,
-    is_fallback, scan_market, score_min, score_max, days, resume,
+    is_fallback, scan_market, score_min, score_max, days, request,
 ):
-    if resume:
-        st.info(
-            f"이어달리기 진행 중 — chunk {current_chunk_index + 1} / {len(chunks)} "
-            f"| 현재 진행 {len(processed_tickers_base)} / {total} | 조회 시작 범위 {_score_range_label(score_min, score_max)}"
-        )
-    else:
-        st.info(
-            f"chunk {current_chunk_index + 1} / {len(chunks)} 실행 중 — "
-            f"{len(current_chunk)}개 종목 | 조회 시작 범위 {_score_range_label(score_min, score_max)}"
-        )
-
+    chunk_no = current_chunk_index + 1
+    prior_finished = st.session_state.get("scan_chunk_finished") is True
+    transition = None if request == "auto" and not prior_finished else request
     if not scan_guard.commit(
         st.session_state,
         exec_token,
@@ -1377,24 +1421,45 @@ def _execute_chunk(
             "scan_current_chunk": current_chunk_index + 1,
             "scan_chunk_total": len(chunks),
             "scan_current_status": "가격 데이터 소스 확인 중",
+            "scan_request": request,
+            "scan_transition": transition,
+            "scan_chunk_finished": None,
             "scan_current_ticker": "-",
             "scan_current_ticker_code": "-",
         },
     ):
         return
 
+    if transition == "auto":
+        st.info(f"정상 자동 진행 — 묶음 {chunk_no} / {len(chunks)}")
+    elif transition == "resume":
+        st.success(f"수동 재개 — 저장 지점부터 묶음 {chunk_no} / {len(chunks)}")
+    else:
+        st.info(f"묶음 {chunk_no} / {len(chunks)} 분석 준비")
+    st.caption(_scan_range_caption(compact=True))
+
+    progress_offset = len(processed_tickers_base)
+    processed_now = progress_offset
+    saved_now = progress_offset
+    _render_live_metrics(chunk_no, len(chunks), processed_now, total, saved_now, "-", "소스 확인")
+    delay_notice = st.empty()
+    delay_notice.caption(PRICE_DELAY_HINT)
+
+    def counts():
+        return processed_now, saved_now
+
     scan_date = datetime.fromisoformat(st.session_state.get("scan_date", datetime.now().date().isoformat()))
     start = (scan_date - timedelta(days=days)).strftime("%Y%m%d")
     end = (scan_date - timedelta(days=1)).strftime("%Y%m%d")
     engine_start = (scan_date - timedelta(days=120)).strftime("%Y%m%d")
     try:
-        with st.spinner("가격 데이터 소스 확인 중..."):
+        with _observe_scan(scan_market, chunk_no, request, "price_probe", counts), st.spinner("가격 데이터 소스 확인 중..."):
             price_info = get_price_source_for_scan(current_chunk, start, end, market=scan_market)
     except Exception as e:
         if scan_guard.finish(
             st.session_state,
             exec_token,
-            {"scan_running": False, "scan_interrupted": True, "scan_current_status": "가격 소스 확인 오류"},
+            {"scan_running": False, "scan_interrupted": True, "scan_current_status": "가격 소스 확인 오류", "scan_chunk_finished": False},
         ):
             st.error(f"가격 데이터 소스 확인 중 오류: {e}")
         return
@@ -1414,6 +1479,10 @@ def _execute_chunk(
     price_src = price_info["source"]
     price_cache_date = price_info.get("cache_date")
     cache_date = ticker_cache_date or price_cache_date
+    source_history = dict(st.session_state.get("scan_chunk_sources", {}))
+    prior_sources = source_history.get(chunk_no, ())
+    if not prior_sources or prior_sources[-1] != price_src:
+        source_history[chunk_no] = (*prior_sources, price_src)
 
     if not scan_guard.commit(
         st.session_state,
@@ -1423,6 +1492,7 @@ def _execute_chunk(
             "scan_interrupted": False,
             "scan_stalled": False,
             "scan_price_src": price_src,
+            "scan_chunk_sources": source_history,
             "scan_current_status": "스캔 진행 중",
             "scan_cache_date": cache_date,
             "scan_market": scan_market,
@@ -1440,12 +1510,14 @@ def _execute_chunk(
 
     processed_base = int(st.session_state.get("scan_processed", 0) or 0)
     fail_base = int(st.session_state.get("scan_fail", 0) or 0)
-    progress_offset = len(processed_tickers_base)
+    _render_live_metrics(chunk_no, len(chunks), processed_now, total, saved_now, price_src, "분석 중")
+    previous_callback = None
 
     progress_bar = st.progress(progress_offset / total if total else 0)
     status_text = st.empty()
 
     def update_progress(current, inner_total, name):
+        nonlocal processed_now, previous_callback
         # 무효화된 실행이면 즉시 중단 (저장하지 않음)
         if not scan_guard.heartbeat(st.session_state, exec_token):
             raise scan_guard.StaleRunError()
@@ -1455,11 +1527,18 @@ def _execute_chunk(
         st.session_state["scan_current_ticker_code"] = ticker_code
         st.session_state["scan_current_status"] = "스캔 진행 중"
         st.session_state["scan_progress"] = min(total, absolute_current)  # 화면 표시용
-        progress_bar.progress(absolute_current / total)
-        status_text.text(f"({absolute_current} / {total}) {name}")
-        _update_live_panel(current_chunk_index + 1, len(chunks), min(total, absolute_current), total)
+        processed_now = absolute_current - 1
+        progress_bar.progress(processed_now / total)
+        status_text.caption(f"현재 분석 중: {absolute_current:,}번째 종목 ({name})")
+        now = time.perf_counter()
+        if previous_callback is not None:
+            kst_time = datetime.fromtimestamp(time.time(), KST).strftime("%H:%M:%S")
+            delay_notice.caption(f"직전 구간 {now - previous_callback:.2f}초 · 마지막 갱신 {kst_time} KST (Asia/Seoul)")
+        previous_callback = now
+        _render_live_metrics(chunk_no, len(chunks), processed_now, total, saved_now, price_src, "분석 중")
 
     def save_partial_state(partial_rows, processed_count, fail_count, current_index, total, processed_tickers):
+        nonlocal processed_now, saved_now
         # 결과 행·처리 목록·정상/실패 수를 한 번에(같은 시점 값으로) 저장 → 끊겨도 서로 어긋나지 않음
         current_rows = st.session_state.get("partial_results") or []
         merged_df = _apply_ticker_name_map(
@@ -1482,16 +1561,21 @@ def _execute_chunk(
         if not committed:
             raise scan_guard.StaleRunError()
 
+        saved_now = min(len(tickers), len(merged_processed_tickers))
+        processed_now = saved_now
+        _render_live_metrics(chunk_no, len(chunks), processed_now, len(tickers), saved_now, price_src, "분석 중")
+
     try:
-        df_chunk, processed_count_chunk, fail_count_chunk, processed_tickers_chunk = run_scan(
-            tickers=current_chunk,
-            progress_callback=update_progress,
-            store_all_scores=True,
-            price_date_range=(engine_start, end),
-            price_source_info=price_info,
-            partial_callback=save_partial_state,
-            save_every=5,
-        )
+        with _observe_scan(scan_market, chunk_no, request, "analysis", counts):
+            df_chunk, processed_count_chunk, fail_count_chunk, processed_tickers_chunk = run_scan(
+                tickers=current_chunk,
+                progress_callback=update_progress,
+                store_all_scores=True,
+                price_date_range=(engine_start, end),
+                price_source_info=price_info,
+                partial_callback=save_partial_state,
+                save_every=5,
+            )
     except scan_guard.StaleRunError:
         # 이미 새 실행이 시작됐거나 스캔이 초기화됨 → 아무것도 저장하지 않고 조용히 종료
         return
@@ -1499,7 +1583,7 @@ def _execute_chunk(
         if scan_guard.finish(
             st.session_state,
             exec_token,
-            {"scan_running": False, "scan_interrupted": True, "scan_current_status": "스캔 오류"},
+            {"scan_running": False, "scan_interrupted": True, "scan_current_status": "스캔 오류", "scan_chunk_finished": False},
         ):
             st.error(f"스캔 중 오류: {e}")
         return
@@ -1515,7 +1599,8 @@ def _execute_chunk(
     remaining_after_chunk = [ticker for ticker in tickers if ticker not in merged_lookup]
 
     progress_bar.progress(len(merged_lookup & set(tickers)) / total if total else 0)
-    status_text.text(f"chunk {current_chunk_index + 1} / {len(chunks)} 완료")
+    status_text.text(f"묶음 {chunk_no} / {len(chunks)} 완료")
+    delay_notice.empty()
 
     if not remaining_after_chunk:
         completed = scan_guard.finish(
@@ -1553,6 +1638,7 @@ def _execute_chunk(
             "scan_interrupted": False,
             "scan_stalled": False,
             "scan_current_status": "다음 chunk 대기",
+            "scan_chunk_finished": True,
             "scan_current_chunk": next_chunk_index,
             "scan_chunk_total": len(chunks),
             "scan_current_ticker": "-",
@@ -1594,17 +1680,17 @@ if is_full_scan:
         market_choice, market_choice
     )
     st.sidebar.info(f"{market_label} 전종목 스캔\n소요 시간: 수 분 예상")
-    score_min, score_max = st.sidebar.slider(
-        "박스권 점수 범위",
-        min_value=0,
-        max_value=100,
-        value=st.session_state.get("ui_score_range", (DEFAULT_SCORE_MIN, DEFAULT_SCORE_MAX)),
-        step=5,
+    score_min, score_max = _get_display_score_range()
+    if st.session_state.get("_w_score_range") != (score_min, score_max):
+        st.session_state["_w_score_range"] = (score_min, score_max)
+    st.sidebar.slider(
+        "박스권 점수 범위", min_value=0, max_value=100, step=5,
+        key="_w_score_range", on_change=_sync_score_range,
         help="이 범위에 해당하는 박스권 점수 종목만 표시합니다.",
     )
-    st.session_state["ui_score_range"] = (score_min, score_max)
-    st.sidebar.caption(_md_escape(f"현재 범위: {score_min} ~ {score_max}점 | 목표 비율: {RATIO_LOW} ~ {RATIO_HIGH}%"))
-    st.caption(_md_escape(f"🔍 전체 스캔 모드 ({market_choice}) — 점수 범위: {score_min} ~ {score_max}점"))
+    st.sidebar.caption(_md_escape(f"현재 조회 범위: {score_min} ~ {score_max}점 | 목표 비율: {RATIO_LOW} ~ {RATIO_HIGH}%"))
+    if st.session_state.get("scan_running") or st.session_state.get("scan_interrupted"):
+        st.sidebar.info("범위를 바꾸면 실행 상태에 따라 스캔이 잠시 중단되거나 이어서 진행될 수 있습니다.")
 else:
     top_n = st.sidebar.slider("후보군 종목 수", min_value=15, max_value=100, value=50, step=5)
     st.caption(f"⚡ 빠른 스캔 모드 ({market_choice}) — 거래량 상위 후보군 분석")
@@ -1694,6 +1780,7 @@ else:
   with _resume_slot.container():
       _prog = _resume_progress
       _total = _resume_total
+      st.caption(_scan_range_caption(compact=True))
       if st.session_state.get("scan_stalled"):
           st.warning(
               f"⚠️ 스캔이 멈춘 것으로 보입니다 (화면 재실행 등으로 실행이 끊김). "
@@ -1703,7 +1790,7 @@ else:
       else:
           st.warning(
               f"⚠️ 이전 스캔이 중단되었거나 앱이 재실행되었습니다. "
-              f"현재 진행: {_prog} / {_total} 종목. "
+              f"중간 저장 완료: {_prog} / {_total}건. "
               "아래는 저장된 중간 결과입니다. 이어서 확인하거나 다시 스캔할 수 있습니다."
           )
       st.info(f"부분 결과 {len(st.session_state.get('partial_results', []))}건 복원됨 — 현재까지 {_prog} / {_total} 종목 기준입니다.")
@@ -1732,6 +1819,8 @@ else:
               st.session_state["scan_current_ticker_code"] = "-"
           else:
               st.session_state["trigger_resume"] = True
+
+range_changed = st.session_state.pop("_range_changed", False)
 
 # ── 스캔 버튼 ──────────────────────────────────────────────────
 btn_label = f"🔍 {market_choice} 전체 스캔 시작" if is_full_scan else f"⚡ {market_choice} 빠른 스캔 시작"
@@ -1811,6 +1900,7 @@ if scan_start_clicked:
                           "scan_processed": processed_count,
                           "scan_fail": fail_count,
                           "scan_mode": "fast",
+                          "chart_selection": None,
                           "scan_result_schema": None,
                           "scan_fallback": False,
                           "scan_market": market_choice,
@@ -1886,7 +1976,16 @@ if (
 if _exec_request:
     # 실행 중: 상태 패널은 실시간 갱신용, 결과 슬롯은 '현재 스캔 부분 결과' 단일 요소로 덮어씀
     _render_scan_status_panel(is_running=True, slot=_status_slot)
-    _render_scanning_results(_results_slot)
+    if range_changed:
+        market = st.session_state.get("scan_market", market_choice)
+        with _observe_scan(
+            market, None, "view", "score_filter",
+            lambda: (len(_get_saved_processed_tickers()), len(_get_saved_processed_tickers())),
+        ):
+            _render_scanning_results(_results_slot)
+        range_changed = False
+    else:
+        _render_scanning_results(_results_slot)
     _resume_slot.empty()  # 재개·새 스캔 실행 중에는 멈춤 경고·이어달리기 버튼을 내린다
     _exec_slot_used = True
     with _exec_slot.container():
@@ -1895,7 +1994,7 @@ if _exec_request:
                 scan_market=market_choice,
                 score_min=score_min,
                 score_max=score_max,
-                resume=False,
+                request=_exec_request,
                 days=analysis_days,
             )
         else:
@@ -1903,7 +2002,7 @@ if _exec_request:
                 scan_market=st.session_state.get("scan_market", market_choice),
                 score_min=st.session_state.get("scan_score_min", DEFAULT_FULL_THRESHOLD),
                 score_max=st.session_state.get("scan_score_max", DEFAULT_SCORE_MAX),
-                resume=True,
+                request=_exec_request,
                 days=st.session_state.get("scan_days", 90),
             )
     # 여기 도달 = 실행이 rerun 없이 끝남(거절·오류). 아래에서 일반 화면으로 다시 그린다.
@@ -1920,7 +2019,13 @@ else:
 # ── 결과 표시 ──────────────────────────────────────────────────
 # v11.8: 결과 영역 전체를 슬롯 하나에 담는다. 스캔 실행 중에는 이 슬롯을 단일 요소(현재 스캔 부분 결과 표)로
 #        덮어써서 이전 스캔의 TOP5·표·차트 잔상이 남지 않게 한다 (UI-01).
-with _results_slot.container():
+view_observation = nullcontext()
+if range_changed and st.session_state.get("scan_mode") == "full":
+    saved = len(_get_saved_processed_tickers())
+    view_observation = _observe_scan(
+        st.session_state.get("scan_market", "KOSPI"), None, "view", "score_filter", lambda: (saved, saved),
+    )
+with view_observation, _results_slot.container():
     _is_partial = False
     if (
         (st.session_state.get("scan_running") or st.session_state.get("scan_interrupted"))
@@ -1940,7 +2045,6 @@ with _results_slot.container():
         mode = st.session_state.get("scan_mode", "fast")
         df = _apply_ticker_name_map(display_df.copy(), st.session_state.get("scan_ticker_name_map", {}))
         display_score_min, display_score_max = _get_display_score_range()
-        score_range_label = _score_range_label(display_score_min, display_score_max)
         full_scores = mode == "full" and st.session_state.get("scan_result_schema") == FULL_RESULT_SCHEMA
         metric_errors = _metric_error_count(df)
         if mode == "full":
@@ -1963,7 +2067,15 @@ with _results_slot.container():
         status = _source_status(ticker_src, price_src, is_fb, cache_date)
 
         st.divider()
-        _render_badge_row(market, ticker_src, price_src, mode_label, cache_date, status)
+        sources = {
+            source
+            for chunk_sources in st.session_state.get("scan_chunk_sources", {}).values()
+            for source in chunk_sources
+        } if mode == "full" else set()
+        price_label = "혼합" if not _is_partial and len(sources) > 1 else price_src
+        _render_badge_row(market, ticker_src, price_label, mode_label, cache_date, status)
+        if mode == "full" and (not _is_partial or not (show_resume_ui or _exec_request)):
+            st.caption(_scan_range_caption(compact=_is_partial))
         st.divider()
 
         # UI-05: 값은 짧게(천 단위 구분), 후보 비율은 보조 줄(delta)로 분리해 잘리지 않게
@@ -1987,17 +2099,17 @@ with _results_slot.container():
         if tune_msg and not _is_partial:
             if mode == "full" and ratio > RATIO_HIGH:
                 # UI-04: 굵게(**) 뒤에 바로 한글이 붙으면 별표가 그대로 보이므로 띄어 쓰고,
-                #        '현재 범위'는 실제 설정 범위로 표시
                 st.warning(
                     _md_escape(
                         f"현재 후보 비율: **{ratio}%** (목표 {RATIO_LOW}~{RATIO_HIGH}%)\n\n"
-                        f"현재 설정 범위 {display_score_min}~{display_score_max}점은 후보가 많을 수 있습니다. "
+                        "현재 조회 범위의 후보가 많을 수 있습니다. "
                         "실전 검토는 **70~80점**, 넓게 관찰은 **60~80점** 범위를 추천합니다."
                     )
                 )
                 distribution_rows = _score_band_distribution(df, scanned or processed)
                 if distribution_rows:
                     st.dataframe(pd.DataFrame(distribution_rows), width="stretch", hide_index=True)
+                    st.caption("분포표는 전체 대상 기준, 후보 비율은 점수 산출 종목 기준입니다." if full_scores else "분포표는 전체 대상 기준, 후보 비율은 정상 처리 종목 기준입니다.")
             else:
                 action = "조정하세요." if full_scores else "조정 후 재스캔하세요."
                 st.info(f"ℹ️ {tune_msg}\n\n하한값(score_min)을 **{suggested}**으로 {action}")
@@ -2016,16 +2128,17 @@ with _results_slot.container():
                 st.warning("⚠️ 전체 스캔이 완료되기 전 중단되었습니다. 아래는 부분 결과입니다.")
 
         if df.empty:
+            _chart_picker({})
             if mode == "full":
-                st.warning(f"조건에 맞는 종목 없음 — {score_range_label} 범위 내 종목이 없습니다.")
+                st.warning("현재 조회 범위에 후보가 없습니다.")
             else:
                 st.warning("조건에 맞는 종목 없음 — 박스권 종목이 없습니다.")
         else:
             if not _is_partial:
                 if mode == "full" and not is_fb:
-                    st.success(f"{market} {scanned}개 중 **{found}개** 박스권 후보 ({ratio}%) | {score_range_label} 범위")
+                    st.success(f"{market} {scanned}개 중 **{found}개** 박스권 후보 ({ratio}%)")
                 elif mode == "full" and is_fb:
-                    st.error(f"🚨 제한 모드 — {scanned}개 중 **{found}개** 후보 ({ratio}%) | {score_range_label} 범위")
+                    st.error(f"🚨 제한 모드 — {scanned}개 중 **{found}개** 후보 ({ratio}%)")
                 else:
                     st.success(f"후보군 {scanned}개 분석 완료 — **{found}개** 결과 ({ratio}%)")
 
@@ -2112,21 +2225,17 @@ with _results_slot.container():
             )
 
             st.subheader("박스권 후보")
-            if mode == "full":
-                st.caption(f"{score_range_label} 범위 | 높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
-            else:
-                st.caption(f"높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
-            _render_candidate_table(df)
+            st.caption(f"높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
+            _render_candidate_table(df, mobile_hint=mode == "full")
             st.divider()
 
-            chart_labels = [_chart_option_label(row) for _, row in df.iterrows()]
-            selected_label = st.selectbox("차트 볼 종목 선택", ["선택하세요"] + chart_labels)
-
-            if selected_label != "선택하세요":
-                selected_index = chart_labels.index(selected_label)
-                selected_row = df.iloc[selected_index]
+            chart_rows = {
+                str(row["종목코드"]).strip().zfill(6): row for _, row in df.iterrows()
+            }
+            ticker_code = _chart_picker(chart_rows)
+            if ticker_code:
+                selected_row = chart_rows[ticker_code]
                 selected_name = str(selected_row["종목명"])
-                ticker_code = str(selected_row["종목코드"]).strip().zfill(6)
                 score = selected_row["점수"]
 
                 # ── 검증용 태그 ────────────────────────────────────

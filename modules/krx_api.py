@@ -8,6 +8,8 @@ from typing import Any
 import pandas as pd
 import requests
 
+from modules import scan_observation
+
 
 API_URLS = {
     "KOSPI": "https://data-dbg.krx.co.kr/svc/apis/sto/stk_bydd_trd",
@@ -114,36 +116,41 @@ def _request_daily_trade(bas_dd: str, market: str) -> pd.DataFrame:
     market_up = _normalize_market(market)
     endpoint = get_krx_endpoint_info(market_up)
 
-    response = requests.get(
-        endpoint["url"],
-        params={"basDd": bas_dd},
-        headers={"AUTH_KEY": _get_api_key(market_up)},
-        timeout=20,
-    )
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        raise RuntimeError(f"KRX 응답이 JSON이 아닙니다. status_code={response.status_code}") from exc
-
-    if _is_auth_failed(response.status_code, payload):
-        raise KRXAuthError(
-            "KRX 인증 실패: "
-            f"market={market_up}, api_id={endpoint['api_id']}, url={endpoint['url']}, "
-            "AUTH_KEY 또는 해당 API 활용 신청 승인 상태를 확인하세요."
+    api_key = _get_api_key(market_up)
+    with scan_observation.network_request(bas_dd) as outcome:
+        response = requests.get(
+            endpoint["url"],
+            params={"basDd": bas_dd},
+            headers={"AUTH_KEY": api_key},
+            timeout=20,
         )
 
-    if response.status_code >= 400:
-        raise RuntimeError(f"KRX HTTP 오류: status_code={response.status_code}, body={response.text[:300]}")
+        outcome["status"] = response.status_code
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise RuntimeError(f"KRX 응답이 JSON이 아닙니다. status_code={response.status_code}") from exc
 
-    rows = _extract_rows(payload)
-    if not rows:
-        return pd.DataFrame()
+        if _is_auth_failed(response.status_code, payload):
+            raise KRXAuthError(
+                "KRX 인증 실패: "
+                f"market={market_up}, api_id={endpoint['api_id']}, url={endpoint['url']}, "
+                "AUTH_KEY 또는 해당 API 활용 신청 승인 상태를 확인하세요."
+            )
 
-    df = pd.DataFrame(rows)
-    df["시장"] = market_up
-    df["basDd"] = bas_dd
-    return df
+        if response.status_code >= 400:
+            raise RuntimeError(f"KRX HTTP 오류: status_code={response.status_code}, body={response.text[:300]}")
+
+        rows = _extract_rows(payload)
+        if not rows:
+            outcome["kind"] = "empty"
+            return pd.DataFrame()
+
+        df = pd.DataFrame(rows)
+        df["시장"] = market_up
+        df["basDd"] = bas_dd
+        outcome["kind"] = "success"
+        return df
 
 
 def _candidate_dates(bas_dd: str, max_retry_days: int) -> list[str]:
@@ -158,6 +165,7 @@ def fetch_krx_daily_trade(
     max_retry_days: int = 10,
     verbose: bool = True,
 ) -> pd.DataFrame:
+    scan_observation.count("logical")
     dates = _candidate_dates(bas_dd, max_retry_days if retry_previous else 0)
     df = pd.DataFrame()
     used_bas_dd = bas_dd
@@ -218,7 +226,10 @@ def _calendar_dates(start: str, end: str) -> list[str]:
 
 def _fetch_krx_daily_trade_cached(bas_dd: str, market: str) -> pd.DataFrame:
     key = (market.upper(), bas_dd)
-    if key not in _DAILY_TRADE_CACHE:
+    if key in _DAILY_TRADE_CACHE:
+        scan_observation.count("logical")
+        scan_observation.count("cache_hits")
+    else:
         _DAILY_TRADE_CACHE[key] = fetch_krx_daily_trade(
             bas_dd=bas_dd,
             market=market,
@@ -226,6 +237,10 @@ def _fetch_krx_daily_trade_cached(bas_dd: str, market: str) -> pd.DataFrame:
             verbose=False,
         )
     return _DAILY_TRADE_CACHE[key]
+
+
+def daily_trade_cache_size() -> int:
+    return len(_DAILY_TRADE_CACHE)
 
 
 def fetch_krx_price_history(ticker: str, start: str, end: str, market: str = "KOSPI") -> pd.DataFrame | None:

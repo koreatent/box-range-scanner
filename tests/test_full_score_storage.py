@@ -24,9 +24,6 @@ def _chart_picker(at):
 
 def _view(at, bounds):
     at.sidebar.slider[0].set_value(bounds).run()
-    if at.session_state["ui_score_range"] != bounds:
-        # UI-07 can discard an edit while the implicit widget ID changes.
-        at.sidebar.slider[0].set_value(bounds).run()
     assert at.session_state["ui_score_range"] == bounds
     assert not at.exception
     return next(metric.value for metric in at.metric if metric.label == "박스권 후보")
@@ -75,7 +72,7 @@ def test_range_expansion_matches_fresh_scan_without_price_requests(monkeypatch, 
     assert {0, 100}.issubset(stored["점수"])
     picker = _chart_picker(at)
     assert len(picker.options) == 222
-    picker.select(picker.options[1]).run()
+    picker.select(picker.options[1].split(" · ", 1)[0]).run()
     at.run()
     assert len(chart_calls) == 1
 
@@ -261,7 +258,7 @@ def test_failed_chart_is_retried_for_same_selection_and_success_is_cached(
     ))
     at = _start(_open(app_path))
     picker = _chart_picker(at)
-    selected = picker.options[1]
+    selected = picker.options[1].split(" · ", 1)[0]
     picker.select(selected).run()
     assert len(calls) == 1
     assert "full_scan_chart" not in at.session_state
