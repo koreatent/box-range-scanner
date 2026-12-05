@@ -491,10 +491,10 @@ def _render_scan_status_panel(is_running, slot):
 def _render_live_metrics(chunk, chunks, processed, total, saved, source, state):
     _LIVE_PANEL["chunk"].metric("현재 묶음", str(chunk) if chunks else "—")
     _LIVE_PANEL["chunk_detail"].caption(f"{chunk} / {chunks} 묶음" if chunks else "목록 수집 중")
-    _LIVE_PANEL["progress"].metric("현재 진행", f"{processed:,}" if total else "—")
+    _LIVE_PANEL["progress"].metric("처리 완료", f"{processed:,}" if total else "—")
     if total:
-        _LIVE_PANEL["progress_detail"].caption(f"전체 처리 {processed:,} / {total:,}")
-        _LIVE_PANEL["saved"].caption(f"중간 저장 완료 {saved:,} / {total:,} (5종목 단위)")
+        _LIVE_PANEL["progress_detail"].caption(f"{processed:,} / {total:,}건")
+        _LIVE_PANEL["saved"].caption(f"중간 저장 완료: {saved:,} / {total:,}건 (5종목 단위)")
     else:
         _LIVE_PANEL["progress_detail"].caption("목록 수집 중")
         _LIVE_PANEL["saved"].empty()
@@ -526,11 +526,7 @@ def _render_scan_status_panel_body(is_running):
             f"{chunk}번 {' → '.join(chunk_sources)}" for chunk, chunk_sources in sorted(source_history.items())
         ))
 
-    current_name = st.session_state.get("scan_current_ticker", "-")
-    current_code = st.session_state.get("scan_current_ticker_code", "-")
     if is_running:
-        if current_name and current_name != "-":
-            st.caption(f"현재 처리 종목: {current_name} ({current_code})")
         age = scan_guard.heartbeat_age(st.session_state)
         if age is not None and age > scan_guard.STALL_SECONDS:
             st.warning(f"마지막 진행 갱신 후 {int(age)}초 경과 — 멈춤 의심. 화면을 새로 조작하면 이어달리기를 선택할 수 있습니다.")
@@ -554,7 +550,6 @@ def _render_scanning_results(slot):
         df = df.sort_values("점수", ascending=False).reset_index(drop=True)
     df = _format_candidate_table(df)
     with slot.container():
-        st.caption(_scan_range_caption())
         st.dataframe(df, width="stretch", hide_index=True, height=320, column_config=_candidate_column_config())
 
 
@@ -1033,13 +1028,14 @@ def _get_display_score_range():
     return score_min, score_max
 
 
-def _scan_range_caption():
+def _scan_range_caption(*, compact=False):
     current = _score_range_label(*_get_display_score_range())
     start = _score_range_label(
         st.session_state.get("scan_score_min", DEFAULT_SCORE_MIN),
         st.session_state.get("scan_score_max", DEFAULT_SCORE_MAX),
     )
-    return f"현재 조회 범위 {current} · 시작 시 보기 범위 {start}"
+    start_label = "시작" if compact else "시작 범위"
+    return f"현재 조회 범위 {current} · {start_label} {start}"
 
 
 def _sync_score_range():
@@ -1253,7 +1249,7 @@ def _run_full_scan(scan_market, score_min, score_max=None, request="start", days
             return
 
         total = len(tickers)
-        st.info(f"{scan_market} {total}개 종목 스캔 시작 · 현재 조회 범위 {_score_range_label(score_min, score_max)}")
+        st.info(f"{scan_market} {total}개 종목 스캔 시작")
 
         st.session_state.update(
             {
@@ -1440,7 +1436,7 @@ def _execute_chunk(
         st.success(f"수동 재개 — 저장 지점부터 묶음 {chunk_no} / {len(chunks)}")
     else:
         st.info(f"묶음 {chunk_no} / {len(chunks)} 분석 준비")
-    st.caption(_scan_range_caption())
+    st.caption(_scan_range_caption(compact=True))
 
     progress_offset = len(processed_tickers_base)
     processed_now = progress_offset
@@ -1533,7 +1529,7 @@ def _execute_chunk(
         st.session_state["scan_progress"] = min(total, absolute_current)  # 화면 표시용
         processed_now = absolute_current - 1
         progress_bar.progress(processed_now / total)
-        status_text.text(f"({absolute_current} / {total}) {name}")
+        status_text.caption(f"현재 분석 중: {absolute_current:,}번째 종목 ({name})")
         now = time.perf_counter()
         if previous_callback is not None:
             kst_time = datetime.fromtimestamp(time.time(), KST).strftime("%H:%M:%S")
@@ -1692,12 +1688,9 @@ if is_full_scan:
         key="_w_score_range", on_change=_sync_score_range,
         help="이 범위에 해당하는 박스권 점수 종목만 표시합니다.",
     )
-    st.sidebar.caption(_md_escape(f"현재 범위: {score_min} ~ {score_max}점 | 목표 비율: {RATIO_LOW} ~ {RATIO_HIGH}%"))
-    if st.session_state.get("scan_mode") == "full" and st.session_state.get("scan_total"):
-        st.sidebar.caption(_scan_range_caption())
+    st.sidebar.caption(_md_escape(f"현재 조회 범위: {score_min} ~ {score_max}점 | 목표 비율: {RATIO_LOW} ~ {RATIO_HIGH}%"))
     if st.session_state.get("scan_running") or st.session_state.get("scan_interrupted"):
         st.sidebar.info("범위를 바꾸면 실행 상태에 따라 스캔이 잠시 중단되거나 이어서 진행될 수 있습니다.")
-    st.caption(_md_escape(f"🔍 전체 스캔 모드 ({market_choice}) — 점수 범위: {score_min} ~ {score_max}점"))
 else:
     top_n = st.sidebar.slider("후보군 종목 수", min_value=15, max_value=100, value=50, step=5)
     st.caption(f"⚡ 빠른 스캔 모드 ({market_choice}) — 거래량 상위 후보군 분석")
@@ -1787,7 +1780,7 @@ else:
   with _resume_slot.container():
       _prog = _resume_progress
       _total = _resume_total
-      st.caption(_scan_range_caption())
+      st.caption(_scan_range_caption(compact=True))
       if st.session_state.get("scan_stalled"):
           st.warning(
               f"⚠️ 스캔이 멈춘 것으로 보입니다 (화면 재실행 등으로 실행이 끊김). "
@@ -1797,7 +1790,7 @@ else:
       else:
           st.warning(
               f"⚠️ 이전 스캔이 중단되었거나 앱이 재실행되었습니다. "
-              f"현재 진행: {_prog} / {_total} 종목. "
+              f"중간 저장 완료: {_prog} / {_total}건. "
               "아래는 저장된 중간 결과입니다. 이어서 확인하거나 다시 스캔할 수 있습니다."
           )
       st.info(f"부분 결과 {len(st.session_state.get('partial_results', []))}건 복원됨 — 현재까지 {_prog} / {_total} 종목 기준입니다.")
@@ -2052,7 +2045,6 @@ with view_observation, _results_slot.container():
         mode = st.session_state.get("scan_mode", "fast")
         df = _apply_ticker_name_map(display_df.copy(), st.session_state.get("scan_ticker_name_map", {}))
         display_score_min, display_score_max = _get_display_score_range()
-        score_range_label = _score_range_label(display_score_min, display_score_max)
         full_scores = mode == "full" and st.session_state.get("scan_result_schema") == FULL_RESULT_SCHEMA
         metric_errors = _metric_error_count(df)
         if mode == "full":
@@ -2082,6 +2074,8 @@ with view_observation, _results_slot.container():
         } if mode == "full" else set()
         price_label = "혼합" if not _is_partial and len(sources) > 1 else price_src
         _render_badge_row(market, ticker_src, price_label, mode_label, cache_date, status)
+        if mode == "full" and (not _is_partial or not (show_resume_ui or _exec_request)):
+            st.caption(_scan_range_caption(compact=_is_partial))
         st.divider()
 
         # UI-05: 값은 짧게(천 단위 구분), 후보 비율은 보조 줄(delta)로 분리해 잘리지 않게
@@ -2091,7 +2085,6 @@ with view_observation, _results_slot.container():
         col3.metric("실패/스킵", f"{int(fail or 0):,}개")
         col4.metric("박스권 후보", f"{found:,}개", delta=f"비율 {ratio}%", delta_color="off", delta_arrow="off")
         if mode == "full":
-            st.caption(_scan_range_caption())
             denominator_label = "점수" if full_scores else "정상 처리"
             col4.caption(f"{denominator_label} {ratio_denominator:,}개 기준")
 
@@ -2106,11 +2099,10 @@ with view_observation, _results_slot.container():
         if tune_msg and not _is_partial:
             if mode == "full" and ratio > RATIO_HIGH:
                 # UI-04: 굵게(**) 뒤에 바로 한글이 붙으면 별표가 그대로 보이므로 띄어 쓰고,
-                #        '현재 범위'는 실제 설정 범위로 표시
                 st.warning(
                     _md_escape(
                         f"현재 후보 비율: **{ratio}%** (목표 {RATIO_LOW}~{RATIO_HIGH}%)\n\n"
-                        f"현재 설정 범위 {display_score_min}~{display_score_max}점은 후보가 많을 수 있습니다. "
+                        "현재 조회 범위의 후보가 많을 수 있습니다. "
                         "실전 검토는 **70~80점**, 넓게 관찰은 **60~80점** 범위를 추천합니다."
                     )
                 )
@@ -2138,15 +2130,15 @@ with view_observation, _results_slot.container():
         if df.empty:
             _chart_picker({})
             if mode == "full":
-                st.warning(f"조건에 맞는 종목 없음 — {score_range_label} 범위 내 종목이 없습니다.")
+                st.warning("현재 조회 범위에 후보가 없습니다.")
             else:
                 st.warning("조건에 맞는 종목 없음 — 박스권 종목이 없습니다.")
         else:
             if not _is_partial:
                 if mode == "full" and not is_fb:
-                    st.success(f"{market} {scanned}개 중 **{found}개** 박스권 후보 ({ratio}%) | {score_range_label} 범위")
+                    st.success(f"{market} {scanned}개 중 **{found}개** 박스권 후보 ({ratio}%)")
                 elif mode == "full" and is_fb:
-                    st.error(f"🚨 제한 모드 — {scanned}개 중 **{found}개** 후보 ({ratio}%) | {score_range_label} 범위")
+                    st.error(f"🚨 제한 모드 — {scanned}개 중 **{found}개** 후보 ({ratio}%)")
                 else:
                     st.success(f"후보군 {scanned}개 분석 완료 — **{found}개** 결과 ({ratio}%)")
 
@@ -2233,10 +2225,7 @@ with view_observation, _results_slot.container():
             )
 
             st.subheader("박스권 후보")
-            if mode == "full":
-                st.caption(f"{score_range_label} 범위 | 높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
-            else:
-                st.caption(f"높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
+            st.caption(f"높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
             _render_candidate_table(df, mobile_hint=mode == "full")
             st.divider()
 

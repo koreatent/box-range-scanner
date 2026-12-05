@@ -24,9 +24,6 @@ def _chart_picker(at):
 
 def _view(at, bounds):
     at.sidebar.slider[0].set_value(bounds).run()
-    if at.session_state["ui_score_range"] != bounds:
-        # UI-07 can discard an edit while the implicit widget ID changes.
-        at.sidebar.slider[0].set_value(bounds).run()
     assert at.session_state["ui_score_range"] == bounds
     assert not at.exception
     return next(metric.value for metric in at.metric if metric.label == "박스권 후보")

@@ -53,7 +53,7 @@ def test_start_range_and_judgment_survive_view_changes_and_resume(monkeypatch, f
     ss["validation_log"] = [judgment]
     _range(at, (55, 80))
     assert ss["scan_stalled"] and _resume_button(at)
-    assert any("현재 조회 범위" in el.value and "시작 시 보기 범위" in el.value for el in at.caption)
+    assert any("현재 조회 범위" in el.value and "· 시작 " in el.value for el in at.caption)
     _resume_button(at).click().run()
     _assert_clean_completion(at, 16)
     assert ss["scan_transition"] == "resume"
@@ -77,7 +77,7 @@ def test_auto_transition_mixed_sources_and_final_checkpoint(monkeypatch, fake_ma
     assert at.session_state["scan_transition"] == "auto"
     assert at.session_state["scan_chunk_sources"] == {1: ("KRX_API",), 2: ("CACHE",)}
     assert any(metric.label == "가격 소스" and metric.value == "혼합" for metric in at.metric)
-    assert any("중간 저장 완료 104 / 104" in el.value for el in at.caption)
+    assert any("중간 저장 완료: 104 / 104건" in el.value for el in at.caption)
     assert not any("직전 구간" in el.value or "첫 종목의 시세" in el.value for el in at.caption)
     assert fake_market.calls == 104
 
