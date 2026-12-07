@@ -4,6 +4,10 @@ streamlit_app.py — v11.9
 
 변경 이력:
   v11.9 - 전체 스캔 점수 저장과 조회 범위 분리
+          P3 (병합·배포 전) KRX OpenAPI 거래량 순위로 빠른 스캔 대상 선정
+          실제 시도 수로 진행률 표시, 빠른 스캔과 전체 스캔 결과 상태 분리
+          KRX 설정·인증·조회 오류 및 최근 거래일 데이터 없음 구분
+          확인 후 유효 목록 확보 시에만 중단된 전체 스캔 재개 지점 초기화
   v11.8 - 실전 검증 후속 안정화 (점수·돌파신호 계산식, KRX 연결, 실행 토큰, 집계·이어달리기 구조 변경 없음)
           UI-01 이어달리기 안내·상태 패널·실행 영역·결과 영역을 각각 슬롯 하나로 묶음.
                 스캔 실행 중에는 결과 슬롯을 '현재 스캔 부분 결과' 표 하나로 덮어써 이전 스캔 잔상 제거
@@ -91,7 +95,7 @@ from box_range_scanner import (
     get_price_source_for_scan,
     run_scan,
 )
-from modules import scan_guard, scan_observation
+from modules import fast_scan, scan_guard, scan_observation
 
 try:
     import FinanceDataReader as fdr
@@ -1162,6 +1166,7 @@ def _reset_scan_state_for_new_scan():
         "scan_ratio",
         "scan_threshold_used",
         "scan_result_schema",
+        "fast_scan_universe",
         "full_scan_chart",
         "result",
         "tune_msg",
@@ -1189,6 +1194,101 @@ def _reset_scan_state_for_new_scan():
     scan_guard.invalidate(st.session_state)
     for key in keys_to_clear:
         st.session_state.pop(key, None)
+
+
+def _run_fast_scan(market, count, days, resume_slot):
+    ss = st.session_state
+    ss["_fast_scan_busy"] = True
+    try:
+        try:
+            with st.spinner("최근 거래일 거래량 순위 조회 중..."):
+                universe = fast_scan.load_fast_scan_universe(market, count)
+        except fast_scan.FastScanLookupError as exc:
+            st.error(f"🚨 {market} 빠른 스캔 중단 — {exc}")
+            if "result" in ss or ss.get("partial_results"):
+                st.info("ℹ️ 아래는 이전 스캔 결과입니다.")
+            return
+
+        if ss.get("scan_running") or ss.get("chunk_executing") or ss.get("trigger_resume") or ss.get("trigger_clear"):
+            return
+
+        total = len(universe.tickers)
+        resume_slot.empty()
+        _reset_scan_state_for_new_scan()
+        ss.pop("chart_meta", None)
+        names = {code: name for code, name in universe.names.items() if not _is_invalid_ticker_name(name, code)}
+        ss.update(
+            scan_id=uuid.uuid4().hex, scan_mode="fast", scan_market=market,
+            scan_days=days, scan_date=datetime.now().strftime("%Y-%m-%d"),
+            scan_total=total, scan_progress=0, scan_running=False,
+            scan_interrupted=False, chunk_executing=False, scan_fallback=False,
+            scan_ticker_src="KRX_API", scan_ticker_name_map=names,
+            scan_score_min=FAST_SCORE_THRESHOLD, scan_score_max=100,
+            scan_threshold_used=FAST_SCORE_THRESHOLD, scan_result_schema=None,
+            fast_scan_universe=universe,
+        )
+        progress = st.progress(0, text=f"분석 진행 0 / {total}건")
+
+        def update_progress(index, _total, _name):
+            attempted = index - 1  # 엔진 콜백은 각 종목 시도 직전에 호출된다.
+            ss["scan_progress"] = attempted
+            progress.progress(attempted / total, text=f"분석 진행 {attempted} / {total}건")
+
+        try:
+            price_info = get_price_source_for_scan(
+                universe.tickers, _get_date(days), _get_date(1), market=market,
+            )
+            df, normal, failed, _ = run_scan(
+                tickers=universe.tickers,
+                progress_callback=update_progress,
+                score_threshold=FAST_SCORE_THRESHOLD,
+                price_source_info=price_info,
+            )
+            attempted = normal + failed
+            if attempted != total:
+                raise ValueError("빠른 스캔 시도 수 불일치")
+            ss.update(
+                result=_apply_ticker_name_map(df, names),
+                scan_processed=normal, scan_fail=failed, scan_progress=attempted,
+                scan_price_src=price_info["source"], scan_cache_date=price_info.get("cache_date"),
+                scan_current_status="빠른 스캔 완료",
+            )
+        except Exception:
+            ss["scan_current_status"] = "빠른 스캔 중단"
+            st.error("🚨 빠른 스캔 중단 — 가격 조회 또는 분석을 완료하지 못했습니다.")
+        finally:
+            progress.empty()
+    finally:
+        ss.pop("_fast_scan_busy", None)
+
+
+def _render_fast_scan_summary(market, total, normal, failed):
+    ss = st.session_state
+    universe = ss.get("fast_scan_universe")
+    requested_count = sum(universe.requested.values()) if universe else total
+    if not normal:
+        st.warning("⚠️ 분석 완료 — 정상 분석 0건. 표시할 결과가 없습니다.")
+    elif total < requested_count:
+        st.info("ℹ️ 분석 완료 — 유효한 거래량 순위 종목이 요청 수보다 적습니다.")
+    else:
+        st.success("✅ 빠른 스캔 완료")
+
+    cols = st.columns(4)
+    cols[0].metric("분석 진행", f"{normal + failed:,} / {total:,}")
+    cols[1].metric("대상 시장", market)
+    cols[2].metric("상태", "완료")
+    cols[3].metric("분석 결과", f"정상 {normal:,}건" if normal else "해당 없음")
+    cols[3].caption(f"정상 {normal:,}건 · 실패 {failed:,}건 (실제 대상 {total:,}건)")
+    if universe:
+        counts = " · ".join(
+            f"{name} {universe.actual[name]:,}/{limit:,}개"
+            for name, limit in universe.requested.items()
+        )
+        day = universe.bas_dd
+        st.caption(f"요청 {requested_count:,}개 · 실제 {total:,}개 · {counts} (실제/배정)")
+        st.caption(f"거래량 기준일 {day[:4]}-{day[4:6]}-{day[6:]}")
+    st.caption(f"목록 출처 {ss.get('scan_ticker_src', '-')} · 가격 출처 {ss.get('scan_price_src', '-')}")
+    st.caption("점수 범위 필터 미적용 (정상 분석 전체 표시)")
 
 
 def _prepare_new_full_scan_start(days):
@@ -1824,8 +1924,11 @@ range_changed = st.session_state.pop("_range_changed", False)
 
 # ── 스캔 버튼 ──────────────────────────────────────────────────
 btn_label = f"🔍 {market_choice} 전체 스캔 시작" if is_full_scan else f"⚡ {market_choice} 빠른 스캔 시작"
-is_scan_busy = bool(st.session_state.get("scan_running") or st.session_state.get("chunk_executing"))
-# v11.8: 상태 패널·실행 영역·결과 영역은 각각 슬롯 하나. 이번 실행에서 쓰지 않으면 비운다.
+is_scan_busy = bool(
+    st.session_state.get("scan_running") or st.session_state.get("chunk_executing")
+    or st.session_state.get("_fast_scan_busy")
+)
+# 상태 패널, 실행 영역, 결과 영역은 실행별로 각각 한 슬롯을 사용한다.
 _status_slot = st.empty()
 scan_start_clicked = st.button(btn_label, width="stretch", disabled=is_scan_busy)
 _exec_slot = st.empty()
@@ -1833,112 +1936,41 @@ _results_slot = st.empty()
 _exec_request = None
 _exec_slot_used = False
 
-if scan_start_clicked:
+fast_request = None if is_full_scan else (
+    market_choice, top_n, analysis_days, st.session_state.get("scan_id")
+)
+pending_fast_request = st.session_state.get("_pending_fast_request")
+if pending_fast_request != fast_request or not show_resume_ui or is_scan_busy or resume_btn or clear_partial_btn:
+    st.session_state.pop("_pending_fast_request", None)
+
+if scan_start_clicked and not is_scan_busy:
     if is_full_scan:
         _prepare_new_full_scan_start(analysis_days)
         _exec_request = "start"
-    else:
-      _exec_slot_used = True
-      with _exec_slot.container():
-          st.session_state["scan_days"] = analysis_days
-          st.session_state["scan_date"] = datetime.now().strftime("%Y-%m-%d")
-          with st.spinner("분석 중..."):
-              try:
-                  today_str = _get_date(1)
-                  tickers = None
+    elif show_resume_ui:
+        st.session_state["_pending_fast_request"] = fast_request
 
-                  if _KRX_AVAILABLE:
-                      try:
-                          krx_market = "KOSDAQ" if market_choice == "KOSDAQ" else "KOSPI"
-                          top_df = krx_stock.get_market_trading_volume_by_ticker(today_str, market=krx_market)
-                          if top_df is not None and not top_df.empty:
-                              tickers = [
-                                  str(t).zfill(6)
-                                  for t in top_df.sort_values("거래량", ascending=False).head(top_n).index.tolist()
-                              ]
-                      except Exception:
-                          pass
+run_fast = scan_start_clicked and not is_scan_busy and not is_full_scan and not show_resume_ui
+if st.session_state.get("_pending_fast_request") is not None:
+    confirm_slot = st.empty()
+    with confirm_slot.container():
+        saved_market = st.session_state.get("scan_market", "-")
+        st.warning(
+            f"⚠️ {saved_market} 전체 스캔 저장 지점 {_resume_progress:,} / {_resume_total:,}건. "
+            "빠른 분석을 시작하면 재개 지점이 삭제됩니다. "
+            "취소하거나 조회에 실패하거나 거래량 기준일이 다르면 기록이 보존됩니다."
+        )
+        if st.button("취소 (전체 스캔 기록 유지)", width="stretch"):
+            st.session_state.pop("_pending_fast_request", None)
+            confirm_slot.empty()
+        elif st.button("기존 기록 지우고 빠른 스캔 실행", width="stretch"):
+            run_fast = st.session_state.pop("_pending_fast_request", None) == fast_request
+            confirm_slot.empty()
 
-                  if not tickers:
-                      fb = FALLBACK_KOSDAQ if market_choice == "KOSDAQ" else FALLBACK_KOSPI
-                      tickers = fb
-
-                  if market_choice == "ALL" and _KRX_AVAILABLE:
-                      try:
-                          tickers_k = []
-                          tickers_q = []
-                          for mkt, store in [("KOSPI", tickers_k), ("KOSDAQ", tickers_q)]:
-                              td = krx_stock.get_market_trading_volume_by_ticker(today_str, market=mkt)
-                              if td is not None and not td.empty:
-                                  store += [
-                                      str(t).zfill(6)
-                                      for t in td.sort_values("거래량", ascending=False).head(top_n // 2).index.tolist()
-                                  ]
-                          merged = list(dict.fromkeys(tickers_k + tickers_q))
-                          merged.sort()
-                          tickers = merged if merged else tickers
-                      except Exception:
-                          pass
-
-                  start = _get_date(analysis_days)
-                  end = _get_date(1)
-                  ticker_name_map = _build_ticker_name_map(tickers, market_choice)
-                  price_info = get_price_source_for_scan(tickers, start, end, market=market_choice)
-
-                  df, processed_count, fail_count, _ = run_scan(
-                      tickers=tickers,
-                      score_threshold=FAST_SCORE_THRESHOLD,
-                      price_source_info=price_info,
-                  )
-                  df = _apply_ticker_name_map(df, ticker_name_map)
-                  ratio = round(len(df) / processed_count * 100, 1) if processed_count > 0 else 0
-
-                  st.session_state.update(
-                      {
-                          "result": df,
-                          "scan_total": len(tickers),
-                          "scan_processed": processed_count,
-                          "scan_fail": fail_count,
-                          "scan_mode": "fast",
-                          "chart_selection": None,
-                          "scan_result_schema": None,
-                          "scan_fallback": False,
-                          "scan_market": market_choice,
-                          "scan_ticker_src": "PYKRX",
-                          "scan_ticker_name_map": ticker_name_map,
-                          "scan_price_src": price_info["source"],
-                          "scan_current_status": "빠른 스캔 완료",
-                          "scan_cache_date": price_info.get("cache_date"),
-                          "scan_ratio": ratio,
-                          "scan_threshold_used": FAST_SCORE_THRESHOLD,
-                          "tune_msg": None,
-                          "suggested_threshold": DEFAULT_FULL_THRESHOLD,
-                          "scan_score_min": FAST_SCORE_THRESHOLD,
-                          "scan_score_max": 100,
-                          "scan_days": analysis_days,
-                          "scan_date": st.session_state.get("scan_date", datetime.now().strftime("%Y-%m-%d")),
-                          "partial_results": [],
-                          "processed_tickers": [],
-                          "scan_all_tickers": [],
-                          "scan_tickers": [],
-                          "scan_progress": 0,
-                          "scan_running": False,
-                          "scan_interrupted": False,
-                          "current_chunk_index": 0,
-                          "chunk_executing": False,
-                      }
-                  )
-              except Exception as e:
-                  st.session_state["scan_running"] = False
-                  st.session_state["scan_interrupted"] = False
-                  st.session_state["partial_results"] = []
-                  st.session_state["processed_tickers"] = []
-                  st.session_state["scan_all_tickers"] = []
-                  st.session_state["scan_tickers"] = []
-                  st.session_state["scan_progress"] = 0
-                  st.session_state["current_chunk_index"] = 0
-                  st.session_state["chunk_executing"] = False
-                  st.error(f"오류 발생: {e}")
+if run_fast:
+    _exec_slot_used = True
+    with _exec_slot.container():
+        _run_fast_scan(market_choice, top_n, analysis_days, _resume_slot)
 
 if st.session_state.get("trigger_clear"):
     st.session_state["trigger_clear"] = False
@@ -2011,7 +2043,7 @@ if not _exec_slot_used:
     _exec_slot.empty()
 if st.session_state.get("scan_running") or st.session_state.get("chunk_executing"):
     _render_scan_status_panel(is_running=True, slot=_status_slot)
-elif _scan_completed_for_status():
+elif st.session_state.get("scan_mode") == "full" and _scan_completed_for_status():
     _render_scan_status_panel(is_running=False, slot=_status_slot)
 else:
     _status_slot.empty()
@@ -2066,27 +2098,30 @@ with view_observation, _results_slot.container():
         mode_label = "전체 스캔" if mode == "full" else "빠른 스캔"
         status = _source_status(ticker_src, price_src, is_fb, cache_date)
 
-        st.divider()
-        sources = {
-            source
-            for chunk_sources in st.session_state.get("scan_chunk_sources", {}).values()
-            for source in chunk_sources
-        } if mode == "full" else set()
-        price_label = "혼합" if not _is_partial and len(sources) > 1 else price_src
-        _render_badge_row(market, ticker_src, price_label, mode_label, cache_date, status)
-        if mode == "full" and (not _is_partial or not (show_resume_ui or _exec_request)):
-            st.caption(_scan_range_caption(compact=_is_partial))
-        st.divider()
+        if mode == "fast":
+            _render_fast_scan_summary(market, scanned, processed, fail)
+        else:
+            st.divider()
+            sources = {
+                source
+                for chunk_sources in st.session_state.get("scan_chunk_sources", {}).values()
+                for source in chunk_sources
+            } if mode == "full" else set()
+            price_label = "혼합" if not _is_partial and len(sources) > 1 else price_src
+            _render_badge_row(market, ticker_src, price_label, mode_label, cache_date, status)
+            if mode == "full" and (not _is_partial or not (show_resume_ui or _exec_request)):
+                st.caption(_scan_range_caption(compact=_is_partial))
+            st.divider()
 
-        # UI-05: 값은 짧게(천 단위 구분), 후보 비율은 보조 줄(delta)로 분리해 잘리지 않게
-        col1, col2, col3, col4 = st.columns(4)
-        col1.metric("총 대상", f"{int(scanned or 0):,}개")
-        col2.metric("정상 처리", f"{int(processed or 0):,}개")
-        col3.metric("실패/스킵", f"{int(fail or 0):,}개")
-        col4.metric("박스권 후보", f"{found:,}개", delta=f"비율 {ratio}%", delta_color="off", delta_arrow="off")
-        if mode == "full":
-            denominator_label = "점수" if full_scores else "정상 처리"
-            col4.caption(f"{denominator_label} {ratio_denominator:,}개 기준")
+            # UI-05: 값은 짧게(천 단위 구분), 후보 비율은 보조 줄(delta)로 분리해 잘리지 않게
+            col1, col2, col3, col4 = st.columns(4)
+            col1.metric("총 대상", f"{int(scanned or 0):,}개")
+            col2.metric("정상 처리", f"{int(processed or 0):,}개")
+            col3.metric("실패/스킵", f"{int(fail or 0):,}개")
+            col4.metric("박스권 후보", f"{found:,}개", delta=f"비율 {ratio}%", delta_color="off", delta_arrow="off")
+            if mode == "full":
+                denominator_label = "점수" if full_scores else "정상 처리"
+                col4.caption(f"{denominator_label} {ratio_denominator:,}개 기준")
 
         if mode == "full" and not full_scores:
             st.warning("이전 저장 형식의 결과입니다. 최초 하한보다 낮은 후보를 보려면 새 전체 스캔이 필요합니다.")
@@ -2131,16 +2166,12 @@ with view_observation, _results_slot.container():
             _chart_picker({})
             if mode == "full":
                 st.warning("현재 조회 범위에 후보가 없습니다.")
-            else:
-                st.warning("조건에 맞는 종목 없음 — 박스권 종목이 없습니다.")
         else:
             if not _is_partial:
                 if mode == "full" and not is_fb:
                     st.success(f"{market} {scanned}개 중 **{found}개** 박스권 후보 ({ratio}%)")
                 elif mode == "full" and is_fb:
                     st.error(f"🚨 제한 모드 — {scanned}개 중 **{found}개** 후보 ({ratio}%)")
-                else:
-                    st.success(f"후보군 {scanned}개 분석 완료 — **{found}개** 결과 ({ratio}%)")
 
             df = df.sort_values(by=["점수", "거래량"], ascending=[False, False]).reset_index(drop=True)
 
@@ -2226,7 +2257,7 @@ with view_observation, _results_slot.container():
 
             st.subheader("박스권 후보")
             st.caption(f"높을수록 박스권 가능성 높음 (100점 최고) | 시장: {market}")
-            _render_candidate_table(df, mobile_hint=mode == "full")
+            _render_candidate_table(df, mobile_hint=True)
             st.divider()
 
             chart_rows = {

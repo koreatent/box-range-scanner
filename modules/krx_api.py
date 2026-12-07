@@ -45,6 +45,10 @@ class KRXAuthError(RuntimeError):
     pass
 
 
+class KRXConfigError(RuntimeError):
+    pass
+
+
 def _load_env_file(path: Path) -> None:
     if not path.exists():
         return
@@ -81,7 +85,7 @@ def _get_api_key(market: str | None = None) -> str:
     api_key = market_key or os.getenv("KRX_API_KEY")
     if not api_key:
         key_name = f"KRX_API_KEY_{market_up} 또는 KRX_API_KEY" if market_up else "KRX_API_KEY"
-        raise RuntimeError(f"{key_name} 환경변수가 설정되지 않았습니다.")
+        raise KRXConfigError(f"{key_name} 환경변수가 설정되지 않았습니다.")
     return api_key
 
 
@@ -112,7 +116,7 @@ def _is_auth_failed(status_code: int, payload: Any) -> bool:
     return False
 
 
-def _request_daily_trade(bas_dd: str, market: str) -> pd.DataFrame:
+def _request_daily_trade(bas_dd: str, market: str, *, strict: bool = False) -> pd.DataFrame:
     market_up = _normalize_market(market)
     endpoint = get_krx_endpoint_info(market_up)
 
@@ -126,6 +130,8 @@ def _request_daily_trade(bas_dd: str, market: str) -> pd.DataFrame:
         )
 
         outcome["status"] = response.status_code
+        if strict and response.status_code == 401:
+            raise KRXAuthError("KRX 인증 실패")
         try:
             payload = response.json()
         except ValueError as exc:
@@ -141,14 +147,34 @@ def _request_daily_trade(bas_dd: str, market: str) -> pd.DataFrame:
         if response.status_code >= 400:
             raise RuntimeError(f"KRX HTTP 오류: status_code={response.status_code}, body={response.text[:300]}")
 
-        rows = _extract_rows(payload)
+        if strict:
+            if not isinstance(payload, dict) or str(payload.get("respCode", "0")) not in {"0", "00", "0000", "200"}:
+                raise ValueError("잘못된 KRX 응답 형식")
+            for key in ("OutBlock_1", "outBlock_1", "output", "data"):
+                if key in payload:
+                    rows = payload[key]
+                    break
+            else:
+                raise ValueError("KRX 응답에 데이터 목록이 없습니다.")
+            if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+                raise ValueError("잘못된 KRX 데이터 목록")
+        else:
+            rows = _extract_rows(payload)
         if not rows:
             outcome["kind"] = "empty"
             return pd.DataFrame()
 
         df = pd.DataFrame(rows)
         df["시장"] = market_up
-        df["basDd"] = bas_dd
+        if strict:
+            for date_column in ("BAS_DD", "basDd"):
+                if date_column in df:
+                    df["basDd"] = df[date_column]
+                    break
+            else:
+                df["basDd"] = payload.get("basDd", bas_dd)
+        else:
+            df["basDd"] = bas_dd
         outcome["kind"] = "success"
         return df
 
@@ -164,6 +190,8 @@ def fetch_krx_daily_trade(
     retry_previous: bool = True,
     max_retry_days: int = 10,
     verbose: bool = True,
+    *,
+    strict: bool = False,
 ) -> pd.DataFrame:
     scan_observation.count("logical")
     dates = _candidate_dates(bas_dd, max_retry_days if retry_previous else 0)
@@ -171,7 +199,10 @@ def fetch_krx_daily_trade(
     used_bas_dd = bas_dd
 
     for candidate_bas_dd in dates:
-        df = _request_daily_trade(candidate_bas_dd, market)
+        df = (
+            _request_daily_trade(candidate_bas_dd, market, strict=True)
+            if strict else _request_daily_trade(candidate_bas_dd, market)
+        )
         if not df.empty:
             used_bas_dd = candidate_bas_dd
             if verbose and candidate_bas_dd != bas_dd:
@@ -185,26 +216,37 @@ def fetch_krx_daily_trade(
             print(f"[WARN] KRX data not found within {max_retry_days} days: requested={bas_dd}, market={market.upper()}")
         return pd.DataFrame(columns=["종목코드", "종목명", "시장", "basDd", *NUMERIC_COLUMNS])
 
+    if strict and ("ACC_TRDVOL" not in df or not any(
+        column in df for column in ("ISU_CD", "ISU_SRT_CD", "isuCd", "isuSrtCd")
+    )):
+        raise ValueError("KRX 응답에 종목코드 또는 거래량이 없습니다.")
     df = df.rename(columns=FIELD_MAP)
+    if strict and df.columns.has_duplicates:
+        raise ValueError("KRX 응답에 중복 필드가 있습니다.")
     required = ["종목코드", "종목명", "시장", "basDd", *NUMERIC_COLUMNS]
     for col in required:
         if col not in df.columns:
             df[col] = pd.NA
 
-    df["종목코드"] = df["종목코드"].astype(str).str.strip().str.zfill(6)
+    df["종목코드"] = df["종목코드"].astype(str).str.strip()
+    if not strict:
+        df["종목코드"] = df["종목코드"].str.zfill(6)
     df["종목명"] = df["종목명"].astype(str)
     df["시장"] = df["시장"].astype(str).str.upper()
-    df["basDd"] = used_bas_dd
+    if not strict:
+        df["basDd"] = used_bas_dd
 
     for col in NUMERIC_COLUMNS:
         df[col] = (
             df[col]
             .astype(str)
             .str.replace(",", "", regex=False)
-            .replace("-", "0")
+            .replace("-", "0" if not strict or col != "거래량" else "")
         )
         df[col] = pd.to_numeric(df[col], errors="coerce")
 
+    if strict:
+        return df
     df = df[df["종목코드"].str.len() == 6]
     df = df.drop_duplicates("종목코드").sort_values("종목코드").reset_index(drop=True)
     return df
