@@ -1,13 +1,16 @@
-from pathlib import Path
+from copy import deepcopy
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pandas as pd
 import pytest
 import requests
 from streamlit.testing.v1 import AppTest
 
-from modules import fast_scan, krx_api
+import box_range_scanner as scanner
+from modules import fast_scan, krx_api, scan_guard
 from test_app_flow import _assert_clean_completion, _interrupt_once_at, _open, _resume_button, _start
 from test_full_score_storage import _fixed_market
 
@@ -283,3 +286,72 @@ def test_all_partial_failure_does_not_start_engine(monkeypatch, fake_market, app
     assert any("KOSDAQ · KRX 데이터 조회 오류" in item.value for item in at.error)
     assert fake_market.calls == 0 and "scan_id" not in at.session_state
     assert [market for market, _ in calls] == ["KOSPI", "KOSDAQ"]
+
+
+def test_failed_lookup_consumes_confirmation_and_retry_requires_fresh_confirmation(
+    monkeypatch, fake_market, app_path
+):
+    _fixed_market(monkeypatch, fake_market, [60] * 12)
+    _interrupt_once_at(fake_market, 7)
+    at = _start(_open(app_path))
+    fake_market.on_call = None
+    lookup = Mock(side_effect=fast_scan.FastScanLookupError("KOSPI · KRX 데이터 조회 오류"))
+    monkeypatch.setattr(fast_scan, "load_fast_scan_universe", lookup)
+    confirm_label = "기존 기록 지우고"
+    fast_mode(at)
+    start_fast(at)
+    lookup.assert_not_called()
+
+    button(at, confirm_label).click().run()
+    lookup.assert_called_once_with("KOSPI", 50)
+    assert any("KRX 데이터 조회 오류" in item.value for item in at.error)
+    assert "_pending_fast_request" not in at.session_state
+
+    at.run()
+    lookup.assert_called_once()
+    assert not any(confirm_label in item.label for item in at.button)
+    start_fast(at)
+    lookup.assert_called_once()
+    button(at, confirm_label).click().run()
+    assert lookup.call_count == 2
+    assert "_pending_fast_request" not in at.session_state
+
+
+def test_fast_busy_blocks_pending_confirmation_and_preserves_checkpoint(
+    monkeypatch, fake_market, app_path
+):
+    _fixed_market(monkeypatch, fake_market, [60] * 12)
+    _interrupt_once_at(fake_market, 7)
+    at = _start(_open(app_path))
+    fake_market.on_call = None
+    fast_mode(at)
+    start_fast(at)
+
+    ss = at.session_state
+    checkpoint_keys = (
+        "scan_id", "scan_mode", "scan_market", "scan_result_schema", "scan_exec_token",
+        "scan_total", "scan_progress", "scan_interrupted", "scan_stalled",
+        "current_chunk_index", "processed_tickers", "partial_results",
+    )
+    checkpoint = deepcopy({key: ss[key] for key in checkpoint_keys})
+    mock_universe(monkeypatch, fake_market.tickers[:3])
+    lookup = Mock(wraps=fast_scan.load_fast_scan_universe)
+    engine = Mock(wraps=scanner.run_scan)
+    invalidate = Mock(wraps=scan_guard.invalidate)
+    monkeypatch.setattr(fast_scan, "load_fast_scan_universe", lookup)
+    monkeypatch.setattr(scanner, "run_scan", engine)
+    monkeypatch.setattr(scan_guard, "invalidate", invalidate)
+
+    # Queue requests from the previous render, before the busy run disables them.
+    button(at, "빠른 스캔 시작").click()
+    button(at, "기존 기록 지우고").click()
+    ss["_fast_scan_busy"] = True
+    at.run()
+    lookup.assert_not_called()
+    engine.assert_not_called()
+    invalidate.assert_not_called()
+    assert not at.exception
+    assert button(at, "빠른 스캔 시작").disabled
+    assert "_pending_fast_request" not in ss
+    assert checkpoint == {key: ss[key] for key in checkpoint_keys}
+    assert _resume_button(at)
