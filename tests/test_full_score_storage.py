@@ -212,13 +212,12 @@ def test_fast_scan_keeps_legacy_engine_and_candidate_contract(monkeypatch, fake_
     from streamlit.testing.v1 import AppTest
 
     _fixed_market(monkeypatch, fake_market, [0, 55, 100])
-    if not scanner._KRX_AVAILABLE:
-        pytest.skip("fast-scan ticker selection requires installed pykrx")
-    tickers = fake_market.tickers
-    monkeypatch.setattr(
-        scanner.krx_stock, "get_market_trading_volume_by_ticker",
-        lambda *a, **kw: pd.DataFrame({"거래량": [1, 2, 3]}, index=tickers), raising=False,
-    )
+    original = krx_api.fetch_krx_daily_trade
+
+    def daily_trade(*args, **kwargs):
+        return original(*args, **kwargs).assign(거래량=[1, 2, 3])
+
+    monkeypatch.setattr(krx_api, "fetch_krx_daily_trade", daily_trade)
     at = AppTest.from_file(app_path).run()
     next(button for button in at.button if "빠른 스캔 시작" in button.label).click().run()
     assert not at.exception
