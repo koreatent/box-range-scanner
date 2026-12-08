@@ -1931,6 +1931,7 @@ is_scan_busy = bool(
 # 상태 패널, 실행 영역, 결과 영역은 실행별로 각각 한 슬롯을 사용한다.
 _status_slot = st.empty()
 scan_start_clicked = st.button(btn_label, width="stretch", disabled=is_scan_busy)
+confirm_slot = st.empty()  # 빠른 스캔 시작 버튼 바로 아래에 확인 창을 예약한다.
 _exec_slot = st.empty()
 _results_slot = st.empty()
 _exec_request = None
@@ -1952,7 +1953,6 @@ if scan_start_clicked and not is_scan_busy:
 
 run_fast = scan_start_clicked and not is_scan_busy and not is_full_scan and not show_resume_ui
 if st.session_state.get("_pending_fast_request") is not None:
-    confirm_slot = st.empty()
     with confirm_slot.container():
         saved_market = st.session_state.get("scan_market", "-")
         st.warning(
